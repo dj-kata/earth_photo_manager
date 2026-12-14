@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QProgressBar,
     QFileDialog,
     QFormLayout,
     QFontComboBox,
@@ -120,7 +121,13 @@ from src.settings import (
 )
 from src.slideshow_window import SlideshowWindow
 from src.tag_dialogs import TagManagerDialog
-from src.tag_store import ImageStatus, Tag, TagCategory, TagStore
+from src.tag_store import (
+    ImageStatus,
+    Tag,
+    TagCategory,
+    TagStore,
+    append_image_tags_to_database,
+)
 from src.thumbnail_cache import ThumbnailCache, load_thumbnail_for_display
 
 
@@ -361,6 +368,8 @@ TRANSLATIONS = {
         "added_tags": "Added {tag} to {count} image(s).",
         "removed_tags": "Removed tag from {count} image(s).",
         "cleared_tags": "Cleared tags from {count} image(s).",
+        "bulk_tag_error": "No tags were applied: {error}",
+        "bulk_tag_unchanged": "These tags are already assigned.",
         "processing_tags": "Processing tags for {count} image(s)...",
         "add_related_tag_placeholder": "Add related tag...",
         "add_tag_placeholder": "Add tag...",
@@ -667,6 +676,8 @@ TRANSLATIONS = {
         "added_tags": "{count} 件の画像に {tag} を追加しました。",
         "removed_tags": "{count} 件の画像からタグを削除しました。",
         "cleared_tags": "{count} 件の画像からタグをクリアしました。",
+        "bulk_tag_error": "タグは適用されませんでした: {error}",
+        "bulk_tag_unchanged": "対象にはすでにタグが設定されています。",
         "processing_tags": "{count} 件の画像のタグを処理中...",
         "add_related_tag_placeholder": "関連タグを追加...",
         "add_tag_placeholder": "タグを追加...",
@@ -2027,8 +2038,30 @@ def _chip_border_color(color: QColor, text_color: str) -> str:
     return darker.name()
 
 
+class BulkTagProgressDialog(QDialog):
+    def __init__(self, label: str, total: int, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(label)
+        self.setWindowModality(Qt.WindowModality.WindowModal)
+        self.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, total)
+        self.progress.setValue(0)
+        self.progress.setFormat("%v / %m (%p%)")
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(label))
+        layout.addWidget(self.progress)
+
+    def reject(self) -> None:
+        # The transaction is atomic and finishes on its worker; do not
+        # dismiss the progress dialog while it is still writing.
+        pass
+
+
 class MainWindow(QMainWindow):
     thumbnail_worker_done = Signal()
+    bulk_tag_progress = Signal(int)
+    bulk_tag_done = Signal(object)
 
     def __init__(self) -> None:
         super().__init__()
@@ -2045,6 +2078,15 @@ class MainWindow(QMainWindow):
             self.settings.folder_list_tag_category_ids()
         )
         self.roots = self.settings.root_folders()
+        self.bulk_tag_executor = ThreadPoolExecutor(max_workers=1)
+        self.bulk_tag_dialog: BulkTagProgressDialog | None = None
+        self.bulk_tag_name = ""
+        self.bulk_tag_progress.connect(
+            self._update_bulk_tag_progress, Qt.ConnectionType.QueuedConnection
+        )
+        self.bulk_tag_done.connect(
+            self._finish_bulk_tags, Qt.ConnectionType.QueuedConnection
+        )
         self.thumbnail_executor = ThreadPoolExecutor(max_workers=THUMBNAIL_WORKER_COUNT)
         self.images: list[ImageFile] = []
         self.file_items_by_path: dict[str, QListWidgetItem] = {}
@@ -5026,29 +5068,91 @@ class MainWindow(QMainWindow):
         self._refresh_current_image_tags()
 
     def _add_tag_to_images(self, tag: Tag, images: list[ImageFile]) -> None:
-        show_busy = len(images) > 1
-        if show_busy:
-            self._begin_busy_operation(self._tr("processing_tags", count=len(images)))
-        tag_ids_to_add = [tag.id, *self.tag_store.related_tag_ids_for(tag)]
-        try:
+        paths = tuple(dict.fromkeys(str(image.path) for image in images))
+        if not paths or self.bulk_tag_dialog is not None:
+            return
+        tag_ids = (tag.id, *self.tag_store.related_tag_ids_for(tag))
+        if len(paths) == 1:
+            path = Path(paths[0])
+            current_ids = self.tag_store.image_tag_ids(path)
+            self.tag_store.set_image_tag_ids(path, [*current_ids, *tag_ids])
             self.related_tag_candidates_cache = None
-            self.thumbnail_icon_cache.clear()
-            for image in images:
-                current_ids = self.tag_store.image_tag_ids(image.path)
-                current_ids.extend(tag_ids_to_add)
-                self.tag_store.set_image_tag_ids(image.path, current_ids)
-                self._refresh_image_item_icon(image)
             self._reload_filter_tag_combos()
             self._refresh_after_tag_data_change()
-        finally:
-            if show_busy:
-                self._end_busy_operation()
-        if len(images) > 1:
-            self.status.setText(
-                self._tr(
-                    "added_tags", tag=self._tag_display_name(tag), count=len(images)
-                )
-            )
+            return
+
+        self.bulk_tag_name = self._tag_display_name(tag)
+        self.bulk_tag_dialog = BulkTagProgressDialog(
+            self._tr("processing_tags", count=len(paths)), len(paths), self
+        )
+        self.bulk_tag_dialog.show()
+        future = self.bulk_tag_executor.submit(
+            append_image_tags_to_database,
+            self.tag_store.database_path,
+            paths,
+            tag_ids,
+            self.bulk_tag_progress.emit,
+        )
+        future.add_done_callback(self.bulk_tag_done.emit)
+
+    def _update_bulk_tag_progress(self, count: int) -> None:
+        if self.bulk_tag_dialog is not None:
+            self.bulk_tag_dialog.progress.setValue(count)
+
+    def _finish_bulk_tags(self, future: Future) -> None:
+        dialog = self.bulk_tag_dialog
+        if dialog is None:
+            return
+        self.bulk_tag_dialog = None
+        try:
+            changed = future.result()
+        except Exception as exc:
+            dialog.accept()
+            dialog.deleteLater()
+            self.status.setText(self._tr("bulk_tag_error", error=str(exc)))
+            return
+        dialog.progress.setValue(dialog.progress.maximum())
+        dialog.accept()
+        dialog.deleteLater()
+        if not changed:
+            self.status.setText(self._tr("bulk_tag_unchanged"))
+            return
+
+        # Update the GUI's in-memory tag index only after SQLite committed.
+        self.tag_store.image_tag_ids_by_path.update(changed)
+        self.related_tag_candidates_cache = None
+        self.thumbnail_icon_cache.clear()
+        for source in changed:
+            self.thumbnail_applied_paths_by_source.pop(source, None)
+        self._reload_filter_tag_combos()
+        if self.ignore_folder_structure_filter_checkbox.isChecked():
+            self.load_folder_images(self.current_folder, preserve_view_state=True)
+        elif self.include_filter_tag_ids or self.exclude_filter_tag_ids:
+            scrollbar = self.file_list.verticalScrollBar()
+            value = scrollbar.value()
+            self._apply_tag_filters()
+            scrollbar.setValue(value)
+        else:
+            # No tag filter: leave the list and selection intact.
+            self._refresh_visible_thumbnail_icons()
+            self._refresh_current_image_tags()
+        folders = {Path(path).parent for path in changed}
+        self._refresh_affected_folder_tag_icons(folders)
+        self.status.setText(self._tr(
+            "added_tags", tag=self.bulk_tag_name, count=len(changed)
+        ))
+
+    def _refresh_affected_folder_tag_icons(self, folders: set[Path]) -> None:
+        stack = [
+            self.folder_tree.topLevelItem(index)
+            for index in range(self.folder_tree.topLevelItemCount())
+        ]
+        while stack:
+            item = stack.pop()
+            path = item.data(0, Qt.ItemDataRole.UserRole)
+            if path and Path(path) in folders:
+                self._refresh_folder_tag_widget(item)
+            stack.extend(item.child(index) for index in range(item.childCount()))
 
     def _remove_tag_from_current_image(self, tag_id: str) -> None:
         images = self._target_images_for_tag_panel()
@@ -5858,7 +5962,11 @@ class MainWindow(QMainWindow):
         self._schedule_visible_thumbnail_priority()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        if self.bulk_tag_dialog is not None:
+            event.ignore()
+            return
         self.thumbnail_closing = True
+        self.bulk_tag_executor.shutdown(wait=False, cancel_futures=True)
         self._save_window_layout()
         self._save_pending_thumbnails()
         self._cancel_thumbnail_worker(clear_saved_queue=False)
