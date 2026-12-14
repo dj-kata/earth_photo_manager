@@ -2,8 +2,7 @@
 写真管理アプリ。  
 強力なタグ付け機能やTweet向け機能などユニークな機能を多数搭載している。
 
-使い方は以下。  
-https://github.com/dj-kata/earth_photo_manager/wiki/%E4%BD%BF%E3%81%84%E6%96%B9
+[使い方を見る（ユーザーガイド）](https://dj-kata.github.io/earth_photo_manager/)
 
 ## for developers
 ### 実行

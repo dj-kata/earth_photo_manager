@@ -1,0 +1,33 @@
+:root { color: #203034; background: #f7f8f5; font: 100%/1.9 "Yu Gothic UI", "Meiryo", sans-serif; }
+body { margin: auto; max-width: 68rem; padding: 0 5%; }
+header { display: flex; gap: .8rem; align-items: center; padding: 1.4rem 0; font: bold 1.15rem system-ui; }
+header img { width: 2.7rem; }
+a { color: #00675b; text-underline-offset: .25em; }
+.layout { display: grid; grid-template-columns: 14rem 1fr; gap: 5%; align-items: start; }
+nav { position: sticky; top: 1rem; padding: 1rem 0; max-height: 90vh; overflow: auto; }
+nav a { display: block; padding: .4rem .8rem; text-decoration: none; border-left: 2px solid #ccd9d5; }
+nav a:hover, nav a:focus { background: #e1efea; border-color: currentColor; }
+main { min-width: 0; overflow-wrap: anywhere; }
+h1, h2, h3 { line-height: 1.5; }
+h1 { font-size: clamp(1.8rem,5vw,2.6rem); margin: 0; }
+h2 { font-size: 1.45rem; margin: 0 0 1rem; }
+h3 { font-size: 1.08rem; margin: 1.7rem 0 .4rem; color: #00675b; }
+section { border-top: 1px solid #ccd9d5; padding: 2rem 0; }
+section:target h2 { color: #00675b; }
+ol { padding-left: 1.6rem; }
+li { margin: .65rem 0; padding-left: .3rem; }
+li::marker { color: #00675b; font-weight: bold; }
+p { margin: .5rem 0 1rem; }
+aside { background: #e3efea; padding: .9rem 1.2rem; border-radius: .5rem; }
+.warning { background: #fff0d8; }
+.download { display: inline-block; padding: .6rem 1.2rem; background: #00675b; color: white; border-radius: .45rem; text-decoration: none; margin-bottom: 2rem; }
+footer { padding: 2rem 0; }
+@media(max-width: 760px) {
+  .layout { display: block; }
+  nav { position: static; display: grid; grid-template-columns: 1fr 1fr; font-size: .9rem; margin-bottom: 1rem; }
+}
+@media print {
+  nav, footer, .download { display: none; }
+  .layout { display: block; }
+  h2, h3 { break-after: avoid; }
+}
