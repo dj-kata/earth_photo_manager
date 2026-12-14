@@ -234,11 +234,11 @@ class PhotoEditorialRenderer:
             overflow |= self._draw_text(
                 painter,
                 document.lead,
-                QRectF(140.0, body_y, 1500.0, 190.0),
+                QRectF(140.0, body_y, 1500.0, 200.0),
                 point_size=38,
                 weight=QFont.Weight.DemiBold,
                 color="#374151",
-                line_height=1.35,
+                line_height=1.28,
             )
             body_y += 220.0
         if document.pull_quote:
@@ -290,7 +290,8 @@ class PhotoEditorialRenderer:
         overflow |= self._draw_text(
             painter,
             self._layout_text(document, "header"),
-            QRectF(120.0, 243.0, 1060.0, 57.0),
+            QRectF(120.0, 243.0, 1060.0, 64.0),
+            line_height=1.08,
             point_size=24,
             weight=QFont.Weight.DemiBold,
             color="#444444",
@@ -300,7 +301,8 @@ class PhotoEditorialRenderer:
         overflow |= self._draw_text(
             painter,
             self._metadata_text(document),
-            QRectF(1220.0, 243.0, 1140.0, 57.0),
+            QRectF(1220.0, 243.0, 1140.0, 64.0),
+            line_height=1.08,
             point_size=22,
             weight=QFont.Weight.DemiBold,
             color="#444444",
