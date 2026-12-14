@@ -10,6 +10,7 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QImage,
+    QImageIOHandler,
     QImageReader,
     QPainter,
     QPen,
@@ -31,6 +32,7 @@ from src.photo_editorial_model import (
     NEWSPAPER_MOSAIC_TEMPLATE_ID,
     PHOTO_ESSAY_ASYMMETRIC_TEMPLATE_ID,
     PHOTO_ESSAY_TEMPLATE_ID,
+    PROFILE_ATLAS_TEMPLATE_ID,
     PROFILE_BANNER_TEMPLATE_ID,
     PROFILE_FEATURE_TEMPLATE_ID,
 )
@@ -49,14 +51,27 @@ PREVIEW_WIDTH = 820
 PREVIEW_HEIGHT = round(PREVIEW_WIDTH * PAGE_HEIGHT / PAGE_WIDTH)
 
 
+def profile_atlas_hero_rect(path: Path) -> QRectF:
+    """Shared photo frame for rendering and the crop editor, after EXIF rotation."""
+    reader = QImageReader(str(path))
+    size = reader.size()
+    rotated = reader.transformation().value & (
+        QImageIOHandler.Transformation.TransformationRotate90.value
+    )
+    width, height = (size.height(), size.width()) if rotated else (size.width(), size.height())
+    if height > 0 and width / height >= 1.18:
+        return QRectF(140.0, 568.0, 2200.0, 1120.0)
+    return QRectF(140.0, 568.0, 1210.0, 1490.0)
+
+
 @dataclass(frozen=True)
 class MagazineFeatureTemplate:
     page_size: QSize = field(default_factory=lambda: QSize(PAGE_SIZE))
     header_rect: QRectF = field(
-        default_factory=lambda: QRectF(140.0, 110.0, 2200.0, 90.0)
+        default_factory=lambda: QRectF(192.0, 85.0, 2096.0, 92.0)
     )
     title_rect: QRectF = field(
-        default_factory=lambda: QRectF(140.0, 245.0, 2200.0, 290.0)
+        default_factory=lambda: QRectF(192.0, 227.0, 2096.0, 243.0)
     )
     hero_rect: QRectF = field(
         default_factory=lambda: QRectF(140.0, 590.0, 1500.0, 1120.0)
@@ -85,7 +100,7 @@ class EditorialRenderResult:
 
 class PhotoEditorialRenderer:
     def __init__(self) -> None:
-        self._image_cache: OrderedDict[tuple[str, int, int], QImage] = OrderedDict()
+        self._image_cache: OrderedDict[tuple[str, int, int, int, int], QImage] = OrderedDict()
 
     def render(
         self,
@@ -146,6 +161,7 @@ class PhotoEditorialRenderer:
                 PHOTO_ESSAY_ASYMMETRIC_TEMPLATE_ID: self._draw_photo_essay_asymmetric,
                 PROFILE_FEATURE_TEMPLATE_ID: self._draw_profile,
                 PROFILE_BANNER_TEMPLATE_ID: self._draw_profile_banner,
+                PROFILE_ATLAS_TEMPLATE_ID: self._draw_profile_atlas,
             }[render_document.template_id]
             missing_paths, text_overflow = draw_template(painter, render_document)
         finally:
@@ -183,37 +199,40 @@ class PhotoEditorialRenderer:
     ) -> tuple[list[Path], bool]:
         template = MAGAZINE_FEATURE_TEMPLATE
         painter.fillRect(QRectF(0.0, 0.0, PAGE_WIDTH, PAGE_HEIGHT), QColor("#f8f5ee"))
-        painter.fillRect(QRectF(0.0, 0.0, PAGE_WIDTH, 26.0), QColor("#b45309"))
+        painter.fillRect(QRectF(140.0, 67.0, 2200.0, 124.0), QColor("#42261c"))
+        painter.fillRect(QRectF(140.0, 67.0, 12.0, 124.0), QColor("#d78a53"))
         overflow = self._draw_text(
             painter,
             self._header_text(self._layout_text(document, "header"), document),
             template.header_rect,
-            point_size=26,
+            point_size=28,
             weight=QFont.Weight.DemiBold,
-            color="#92400e",
-            letter_spacing=2.0,
+            color="#fff2db",
+            letter_spacing=1.5,
             font_role="accent",
             field_key="header_text",
+            vertical_center=True,
         )
-        painter.setPen(QPen(QColor("#b45309"), 3.0))
-        painter.drawLine(140.0, 215.0, 2340.0, 215.0)
         overflow |= self._draw_fitted_text(
             painter,
             document.title,
-            QRectF(template.title_rect.x(), template.title_rect.y(), 2200.0, 190.0),
-            max_size=96.0,
-            min_size=54.0,
+            template.title_rect,
+            max_size=108.0,
+            min_size=44.0,
             weight=QFont.Weight.Bold,
-            color="#1f2937",
-            line_height=1.05,
+            color="#2b201a",
+            line_height=1.03,
+            vertical_center=True,
         )
         overflow |= self._draw_text(
             painter,
             document.subtitle,
-            QRectF(140.0, 445.0, 2200.0, 90.0),
+            QRectF(192.0, 469.0, 2096.0, 90.0),
             point_size=36,
+            line_height=1.08,
             color="#6b4f3a",
         )
+        painter.fillRect(QRectF(140.0, 563.0, 2200.0, 3.0), QColor("#cfa58d"))
 
         missing_paths: list[Path] = []
         hero = document.photos[0]
@@ -231,11 +250,11 @@ class PhotoEditorialRenderer:
             overflow |= self._draw_text(
                 painter,
                 document.lead,
-                QRectF(140.0, body_y, 1500.0, 190.0),
+                QRectF(140.0, body_y, 1500.0, 200.0),
                 point_size=38,
                 weight=QFont.Weight.DemiBold,
                 color="#374151",
-                line_height=1.35,
+                line_height=1.28,
             )
             body_y += 220.0
         if document.pull_quote:
@@ -269,48 +288,51 @@ class PhotoEditorialRenderer:
         self, painter: QPainter, document: EditorialDocument
     ) -> tuple[list[Path], bool]:
         painter.fillRect(QRectF(0.0, 0.0, PAGE_WIDTH, PAGE_HEIGHT), QColor("#f3f0e8"))
-        painter.setPen(QPen(QColor("#202020"), 5.0))
-        painter.drawLine(120.0, 225.0, 2360.0, 225.0)
+        painter.fillRect(QRectF(120.0, 57.0, 2240.0, 5.0), QColor("#202020"))
         overflow = self._draw_fitted_text(
             painter,
             document.publication_title or "THE EARTH OBSERVER",
-            QRectF(120.0, 62.0, 1580.0, 135.0),
-            max_size=68.0,
-            min_size=36.0,
+            QRectF(120.0, 68.0, 2240.0, 142.0),
+            max_size=84.0,
+            min_size=33.0,
             weight=QFont.Weight.Bold,
             color="#111111",
             alignment=Qt.AlignmentFlag.AlignCenter,
             families=TOKENS.serif_families,
+            vertical_center=True,
+        )
+        painter.fillRect(QRectF(120.0, 220.0, 2240.0, 5.0), QColor("#202020"))
+        painter.fillRect(QRectF(120.0, 231.0, 2240.0, 2.0), QColor("#202020"))
+        overflow |= self._draw_text(
+            painter,
+            self._layout_text(document, "header"),
+            QRectF(120.0, 243.0, 1060.0, 64.0),
+            line_height=1.08,
+            point_size=24,
+            weight=QFont.Weight.DemiBold,
+            color="#444444",
+            font_role="accent",
+            field_key="header_text",
         )
         overflow |= self._draw_text(
             painter,
             self._metadata_text(document),
-            QRectF(1740.0, 78.0, 620.0, 100.0),
-            point_size=21,
+            QRectF(1220.0, 243.0, 1140.0, 64.0),
+            line_height=1.08,
+            point_size=22,
             weight=QFont.Weight.DemiBold,
-            color="#222222",
+            color="#444444",
             alignment=Qt.AlignmentFlag.AlignRight,
         )
-        overflow |= self._draw_text(
-            painter,
-            self._layout_text(document, "header"),
-            QRectF(120.0, 235.0, 2240.0, 65.0),
-            point_size=20,
-            weight=QFont.Weight.DemiBold,
-            color="#555555",
-            alignment=Qt.AlignmentFlag.AlignRight,
-            font_role="accent",
-            field_key="header_text",
-        )
-        painter.fillRect(QRectF(120.0, 305.0, 2240.0, 285.0), QColor("#151515"))
+        painter.fillRect(QRectF(120.0, 310.0, 2240.0, 2.0), QColor("#7c7568"))
         overflow |= self._draw_fitted_text(
             painter,
             document.title,
-            QRectF(165.0, 340.0, 2150.0, 215.0),
-            max_size=94.0,
-            min_size=54.0,
+            QRectF(120.0, 326.0, 2240.0, 247.0),
+            max_size=105.0,
+            min_size=44.0,
             weight=QFont.Weight.Bold,
-            color="#ffffff",
+            color="#151515",
             line_height=1.05,
             families=TOKENS.serif_families,
             alignment=Qt.AlignmentFlag.AlignCenter,
@@ -319,12 +341,14 @@ class PhotoEditorialRenderer:
         overflow |= self._draw_text(
             painter,
             document.subtitle,
-            QRectF(120.0, 615.0, 2240.0, 95.0),
-            point_size=34,
+            QRectF(120.0, 594.0, 2240.0, 110.0),
+            point_size=36,
             weight=QFont.Weight.DemiBold,
-            color="#222222",
+            color="#3a342d",
             families=TOKENS.serif_families,
+            alignment=Qt.AlignmentFlag.AlignCenter,
         )
+        painter.fillRect(QRectF(120.0, 716.0, 2240.0, 3.0), QColor("#7c7568"))
 
         missing_paths: list[Path] = []
         hero = document.photos[0]
@@ -384,42 +408,46 @@ class PhotoEditorialRenderer:
         self, painter: QPainter, document: EditorialDocument
     ) -> tuple[list[Path], bool]:
         painter.fillRect(QRectF(0.0, 0.0, PAGE_WIDTH, PAGE_HEIGHT), QColor("#fcfcfa"))
+        painter.fillRect(QRectF(150.0, 86.0, 68.0, 6.0), QColor("#4e6859"))
         overflow = self._draw_text(
             painter,
             self._header_text(self._layout_text(document, "header"), document),
-            QRectF(150.0, 95.0, 2180.0, 70.0),
-            point_size=22,
+            QRectF(150.0, 110.0, 2180.0, 68.0),
+            point_size=24,
             weight=QFont.Weight.DemiBold,
-            color="#6b7280",
-            letter_spacing=5.0,
+            color="#40594b",
+            letter_spacing=3.0,
             font_role="accent",
             field_key="header_text",
         )
         overflow |= self._draw_fitted_text(
             painter,
             document.title,
-            QRectF(150.0, 205.0, 2180.0, 190.0),
-            max_size=92.0,
-            min_size=52.0,
+            QRectF(150.0, 184.0, 2180.0, 224.0),
+            max_size=100.0,
+            min_size=44.0,
             weight=QFont.Weight.DemiBold,
-            color="#111827",
-            line_height=1.05,
+            color="#182722",
+            line_height=1.03,
+            vertical_center=True,
         )
         overflow |= self._draw_text(
             painter,
             document.subtitle,
-            QRectF(150.0, 405.0, 2180.0, 80.0),
-            point_size=31,
-            color="#374151",
+            QRectF(150.0, 425.0, 2180.0, 86.0),
+            point_size=32,
+            line_height=1.08,
+            color="#3b5045",
         )
         overflow |= self._draw_text(
             painter,
             document.lead,
-            QRectF(150.0, 500.0, 2180.0, 190.0),
-            point_size=28,
-            color="#4b5563",
-            line_height=1.4,
+            QRectF(150.0, 516.0, 2180.0, 175.0),
+            point_size=30,
+            color="#3e4b44",
+            line_height=1.35,
         )
+        painter.fillRect(QRectF(150.0, 701.0, 2180.0, 2.0), QColor("#abb8ae"))
 
         missing_paths: list[Path] = []
         hero = document.photos[0]
@@ -601,6 +629,131 @@ class PhotoEditorialRenderer:
         overflow |= grid_overflow
         self._draw_footer(painter, self._layout_text(document, "footer"), "#71847f")
         return missing_paths, overflow
+
+    def _draw_profile_atlas(
+        self, painter: QPainter, document: EditorialDocument
+    ) -> tuple[list[Path], bool]:
+        paper, ink, accent = "#f6f1e6", "#1e3029", "#a04b2e"
+        painter.fillRect(QRectF(0.0, 0.0, PAGE_WIDTH, PAGE_HEIGHT), QColor(paper))
+        painter.fillRect(QRectF(140.0, 86.0, 54.0, 8.0), QColor(accent))
+        painter.fillRect(QRectF(210.0, 89.0, 2130.0, 2.0), QColor("#aaa897"))
+        overflow = self._draw_text(
+            painter,
+            self._header_text(self._layout_text(document, "header"), document),
+            QRectF(140.0, 105.0, 2200.0, 67.0),
+            point_size=24,
+            weight=QFont.Weight.DemiBold,
+            color=accent,
+            letter_spacing=2.0,
+            line_height=1.08,
+            font_role="accent",
+            field_key="header_text",
+        )
+        overflow |= self._draw_fitted_text(
+            painter, document.title, QRectF(140.0, 187.0, 2200.0, 240.0),
+            max_size=126.0, min_size=48.0, weight=QFont.Weight.Bold, color=ink,
+            line_height=1.04, families=TOKENS.serif_families, vertical_center=True,
+        )
+        overflow |= self._draw_text(
+            painter, document.subtitle, QRectF(148.0, 436.0, 2190.0, 95.0),
+            point_size=39, weight=QFont.Weight.DemiBold, color="#4d5a4d",
+            line_height=1.10,
+        )
+        fields = [
+            field for field in document.profile_fields
+            if field.label.strip() or field.value.strip()
+        ]
+        hero = document.photos[0]
+        hero_rect = profile_atlas_hero_rect(hero.source_path)
+        wide = hero_rect.width() > 2000.0
+        if not wide and not (fields or document.lead or document.pull_quote):
+            hero_rect.moveLeft((PAGE_WIDTH - hero_rect.width()) / 2)
+        missing = [] if self._draw_photo(painter, hero, hero_rect) else [hero.source_path]
+        overflow |= self._draw_text(
+            painter, hero.caption,
+            QRectF(hero_rect.x(), hero_rect.bottom() + 16.0, hero_rect.width(), 105.0),
+            point_size=25, color="#4d5a4d", line_height=1.18,
+        )
+
+        fact_x, fact_w = (1280.0, 1060.0) if wide else (1440.0, 900.0)
+        detail_y = 1840.0 if wide else 595.0
+        if document.lead:
+            intro_x, intro_w = (140.0, 1050.0) if wide else (fact_x, fact_w)
+            overflow |= self._draw_text(
+                painter, document.lead, QRectF(intro_x, detail_y, intro_w, 280.0),
+                point_size=34, weight=QFont.Weight.DemiBold, color=ink, line_height=1.20,
+            )
+            if not wide:
+                detail_y += 305.0
+        if fields:
+            overflow |= self._draw_atlas_fields(
+                painter, document, QRectF(fact_x, detail_y, fact_w, 720.0)
+            )
+            detail_y += math.ceil(min(len(fields), 8) / 2) * 180.0 + 40.0
+        if document.pull_quote:
+            quote_x, quote_w = ((140.0, 1050.0) if wide else (fact_x, fact_w))
+            quote_y = (2150.0 if document.lead else 1840.0) if wide else detail_y
+            overflow |= self._draw_quote(
+                painter, document.pull_quote, QRectF(quote_x, quote_y, quote_w, 180.0), accent
+            )
+
+        support_y = 2640.0 if wide and fields else 2420.0 if wide else 2260.0
+        if wide and not fields and not document.lead and not document.pull_quote:
+            support_y = 1840.0
+        has_sections = any(item.heading.strip() or item.body.strip() for item in document.effective_sections())
+        has_support = len(document.photos) > 1
+        if has_sections or has_support:
+            painter.fillRect(QRectF(140.0, support_y - 24.0, 2200.0, 2.0), QColor("#aaa897"))
+        section_width = 1050.0 if has_support else 2200.0
+        if has_sections:
+            overflow |= self._draw_sections(
+                painter, document,
+                QRectF(140.0, support_y, section_width, 3280.0 - support_y),
+                heading_size=30.0, body_size=27.0, color=ink,
+                columns=1 if has_support else 2,
+            )
+        if has_support:
+            grid_x, grid_w = (1280.0, 1060.0) if has_sections else (140.0, 2200.0)
+            grid_missing, grid_overflow = self._draw_photo_grid(
+                painter, document.photos[1:],
+                QRectF(grid_x, support_y, grid_w, 3280.0 - support_y),
+                columns=2 if has_sections else 4, gap=22.0,
+                caption_height=75.0, caption_size=20.0,
+            )
+            missing.extend(grid_missing)
+            overflow |= grid_overflow
+        self._draw_footer(painter, self._layout_text(document, "footer"), "#626454")
+        return missing, overflow
+
+    def _draw_atlas_fields(
+        self, painter: QPainter, document: EditorialDocument, rect: QRectF
+    ) -> bool:
+        fields = [
+            field for field in document.profile_fields
+            if field.label.strip() or field.value.strip()
+        ]
+        overflow = len(fields) > 8
+        for field in fields[8:]:
+            self._overflow_fields.update((f"profile_label:{field.id}", f"profile_value:{field.id}"))
+        columns = 2 if len(fields) > 1 else 1
+        width = (rect.width() - 40.0 * (columns - 1)) / columns
+        for index, field in enumerate(fields[:8]):
+            row, column = divmod(index, columns)
+            x = rect.x() + column * (width + 40.0)
+            y = rect.y() + row * 180.0
+            painter.fillRect(QRectF(x, y, width, 2.0), QColor("#b8a58f"))
+            overflow |= self._draw_fitted_text(
+                painter, field.label, QRectF(x, y + 12.0, width, 53.0),
+                max_size=22.0, min_size=16.0, weight=QFont.Weight.DemiBold,
+                color="#a04b2e", font_role="accent", line_height=1.0,
+            )
+            overflow |= self._draw_fitted_text(
+                painter, field.value, QRectF(x, y + (70.0 if field.label else 18.0), width,
+                                             98.0 if field.label else 145.0),
+                max_size=34.0, min_size=20.0, weight=QFont.Weight.DemiBold,
+                color="#1e3029", font_role="body", line_height=1.09,
+            )
+        return overflow
 
     def _draw_magazine_overlay(
         self, painter: QPainter, document: EditorialDocument
@@ -1123,8 +1276,10 @@ class PhotoEditorialRenderer:
             overflow |= self._draw_text(
                 painter,
                 field.label,
-                QRectF(cell.x() + 20.0, cell.y() + 12.0, cell.width() - 40.0, 66.0),
+                QRectF(cell.x() + 20.0, cell.y() + 5.0, cell.width() - 40.0, 78.0),
                 point_size=28,
+                line_height=1.08,
+                vertical_center=True,
                 weight=QFont.Weight.Bold,
                 color="#ffffff",
             )
@@ -1223,16 +1378,20 @@ class PhotoEditorialRenderer:
             overflow |= self._draw_text(
                 painter,
                 profile_field.label,
-                label_rect.adjusted(18.0, 12.0, -12.0, -8.0),
+                label_rect.adjusted(18.0, 3.0, -12.0, -3.0),
                 point_size=23,
+                line_height=1.08,
+                vertical_center=True,
                 weight=QFont.Weight.DemiBold,
                 color="#ffffff",
             )
             overflow |= self._draw_text(
                 painter,
                 profile_field.value,
-                value_rect.adjusted(20.0, 12.0, -12.0, -8.0),
+                value_rect.adjusted(20.0, 3.0, -12.0, -3.0),
                 point_size=24,
+                line_height=1.08,
+                vertical_center=True,
                 color="#263c37",
             )
         used_height = min(needed_height, rect.height()) + 28.0
@@ -1433,7 +1592,11 @@ class PhotoEditorialRenderer:
         return True
 
     def _load_image(self, path: Path, width: int, height: int) -> QImage:
-        key = (str(path), width, height)
+        try:
+            stat = path.stat()
+        except OSError:
+            return QImage()
+        key = (str(path), width, height, stat.st_mtime_ns, stat.st_size)
         cached = self._image_cache.get(key)
         if cached is not None:
             self._image_cache.move_to_end(key)

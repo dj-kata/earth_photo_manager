@@ -24,7 +24,6 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
-    QSpinBox,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -45,6 +44,7 @@ from src.photo_editorial_model import (
     NEWSPAPER_MOSAIC_TEMPLATE_ID,
     PHOTO_ESSAY_ASYMMETRIC_TEMPLATE_ID,
     PHOTO_ESSAY_TEMPLATE_ID,
+    PROFILE_ATLAS_TEMPLATE_ID,
     PROFILE_BANNER_TEMPLATE_ID,
     PROFILE_FEATURE_TEMPLATE_ID,
 )
@@ -61,9 +61,11 @@ from src.photo_editorial_layout import (
 )
 from src.photo_editorial_renderer import (
     PAGE_SIZE,
+    EditorialRenderResult,
     PREVIEW_HEIGHT,
     PREVIEW_WIDTH,
     PhotoEditorialRenderer,
+    profile_atlas_hero_rect,
 )
 
 
@@ -79,13 +81,16 @@ class EditorialPreviewLabel(QLabel):
         self._image = QImage(image)
         self._fit_image()
 
+    def clear_image(self, placeholder: str) -> None:
+        self._image = None
+        self.setText(placeholder)
+
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         self._fit_image()
 
     def _fit_image(self) -> None:
         if self._image is None or self._image.isNull():
-            self.setPixmap(QPixmap())
             return
         self.setPixmap(
             QPixmap.fromImage(self._image).scaled(
@@ -113,6 +118,7 @@ class PhotoEditorialWindow(QMainWindow):
         self._updating_profile = False
         self._updating_photo_list = False
         self._overflow_fields: set[str] = set()
+        self._last_layout_by_format: dict[str, str] = {}
         self.document = EditorialDocument(
             photos=[
                 EditorialPhoto(
@@ -175,9 +181,6 @@ class PhotoEditorialWindow(QMainWindow):
             self._tr("format_profile"), PROFILE_FEATURE_TEMPLATE_ID
         )
         self.layout_combo = QComboBox()
-        self.layout_seed_spin = QSpinBox()
-        self.layout_seed_spin.setRange(0, 999999)
-        self.layout_seed_spin.setValue(self.document.layout_seed)
         self.another_layout_button = QPushButton(self._tr("another_layout"))
         self._populate_layout_combo(FORMAT_MAGAZINE, self.document.template_id)
         self.title_font_combo = QFontComboBox()
@@ -258,6 +261,7 @@ class PhotoEditorialWindow(QMainWindow):
         self.status_label = QLabel()
         self.status_label.setWordWrap(True)
         self.status_label.setStyleSheet("color: #166534;")
+        self.proof_button = QPushButton(self._tr("view_full_resolution"))
         self.copy_button = QPushButton(self._tr("copy_image"))
         self.save_button = QPushButton(self._tr("save_png"))
         self.import_button = QPushButton(self._tr("import_project"))
@@ -276,9 +280,10 @@ class PhotoEditorialWindow(QMainWindow):
         output_row.addWidget(self.import_button)
         output_row.addWidget(self.export_button)
         output_row.addStretch(1)
+        output_row.addWidget(QLabel(f"{PAGE_SIZE.width()} × {PAGE_SIZE.height()} px"))
+        output_row.addWidget(self.proof_button)
         output_row.addWidget(self.copy_button)
         output_row.addWidget(self.save_button)
-        controls_layout.addLayout(output_row)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -297,8 +302,9 @@ class PhotoEditorialWindow(QMainWindow):
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         central = QWidget()
-        layout = QHBoxLayout(central)
-        layout.addWidget(splitter)
+        layout = QVBoxLayout(central)
+        layout.addWidget(splitter, 1)
+        layout.addLayout(output_row)
         self.setCentralWidget(central)
 
     def _build_basic_group(self) -> QGroupBox:
@@ -306,11 +312,10 @@ class PhotoEditorialWindow(QMainWindow):
         form = QFormLayout(group)
         self.basic_form = form
         form.addRow(self._tr("format"), self.format_combo)
-        form.addRow(self._tr("layout"), self.layout_combo)
-        seed_row = QHBoxLayout()
-        seed_row.addWidget(self.layout_seed_spin)
-        seed_row.addWidget(self.another_layout_button)
-        form.addRow(self._tr("layout_seed"), seed_row)
+        layout_row = QHBoxLayout()
+        layout_row.addWidget(self.layout_combo, 1)
+        layout_row.addWidget(self.another_layout_button)
+        form.addRow(self._tr("layout"), layout_row)
         form.addRow(self._tr("title_font"), self.title_font_combo)
         form.addRow(self._tr("body_font"), self.body_font_combo)
         form.addRow(self._tr("accent_font"), self.accent_font_combo)
@@ -379,7 +384,6 @@ class PhotoEditorialWindow(QMainWindow):
     def _connect_signals(self) -> None:
         self.format_combo.currentIndexChanged.connect(self._format_changed)
         self.layout_combo.currentIndexChanged.connect(self._layout_changed)
-        self.layout_seed_spin.valueChanged.connect(self._layout_seed_changed)
         self.title_font_combo.currentFontChanged.connect(self._schedule_preview)
         self.body_font_combo.currentFontChanged.connect(self._schedule_preview)
         self.accent_font_combo.currentFontChanged.connect(self._schedule_preview)
@@ -416,6 +420,7 @@ class PhotoEditorialWindow(QMainWindow):
         self.crop_button.clicked.connect(self._crop_selected_photo)
         self.photo_up_button.clicked.connect(lambda: self._move_photo(-1))
         self.photo_down_button.clicked.connect(lambda: self._move_photo(1))
+        self.proof_button.clicked.connect(self._show_full_resolution)
         self.copy_button.clicked.connect(self._copy_to_clipboard)
         self.save_button.clicked.connect(self._save_png)
         self.import_button.clicked.connect(self._import_project)
@@ -668,6 +673,9 @@ class PhotoEditorialWindow(QMainWindow):
     def _crop_target_aspect(self, photo: EditorialPhoto) -> float:
         if photo.role != "hero":
             return 4.0 / 3.0
+        if self.document.template_id == PROFILE_ATLAS_TEMPLATE_ID:
+            rect = profile_atlas_hero_rect(photo.source_path)
+            return rect.width() / rect.height()
         if self.document.template_id == PROFILE_FEATURE_TEMPLATE_ID:
             section_count = sum(
                 bool(section.heading.strip() or section.body.strip())
@@ -711,7 +719,9 @@ class PhotoEditorialWindow(QMainWindow):
         self.document.save_layout_photo_selection()
         self._save_layout_text_controls()
         format_id = format_for_template(default_template_id)
-        template_id = self._select_layout(format_id)
+        old_template = self.document.template_id
+        self._last_layout_by_format[format_for_template(old_template)] = old_template
+        template_id = self._last_layout_by_format.get(format_id) or self._select_layout(format_id)
         self._populate_layout_combo(format_id, template_id)
         self.document.template_id = template_id
         self._restore_layout_photo_selection()
@@ -746,29 +756,18 @@ class PhotoEditorialWindow(QMainWindow):
             self._update_format_visibility()
             self._schedule_preview()
 
-    def _layout_seed_changed(self, seed: int) -> None:
-        self.document.layout_seed = seed
-
     def _choose_another_layout(self) -> None:
-        current_id = self.document.template_id
-        format_id = format_for_template(current_id)
-        self.layout_seed_spin.setValue(self.layout_seed_spin.value() + 1)
-        template_id = self._select_layout(format_id, exclude_template_id=current_id)
-        index = self.layout_combo.findData(template_id)
-        if index >= 0:
-            self.layout_combo.setCurrentIndex(index)
+        count = self.layout_combo.count()
+        if count > 1:
+            self.layout_combo.setCurrentIndex((self.layout_combo.currentIndex() + 1) % count)
 
-    def _select_layout(
-        self, format_id: str, exclude_template_id: str | None = None
-    ) -> str:
+    def _select_layout(self, format_id: str) -> str:
         self._sync_document_text()
         return select_layout(
             format_id,
             photo_count=len(self.document.included_photos()),
             text_length=self._content_length(),
             hero_aspect=self._hero_aspect(),
-            seed=self.document.layout_seed,
-            exclude_template_id=exclude_template_id,
         )
 
     def _content_length(self) -> int:
@@ -824,6 +823,7 @@ class PhotoEditorialWindow(QMainWindow):
 
     def _schedule_preview(self) -> None:
         self.status_label.clear()
+        self._set_image_output_available(bool(self.document.included_photos()))
         if hasattr(self, "_render_timer"):
             self._render_timer.start()
 
@@ -843,6 +843,23 @@ class PhotoEditorialWindow(QMainWindow):
         self._save_layout_text_controls()
         self.document.body = self.document.sections[0].body if self.document.sections else ""
 
+    def _set_image_output_available(self, available: bool) -> None:
+        for button in (self.proof_button, self.copy_button, self.save_button):
+            button.setEnabled(available)
+
+    def _render_warnings(self, result: EditorialRenderResult) -> list[str]:
+        warnings = []
+        if result.missing_paths:
+            warnings.append(
+                self._tr(
+                    "missing_photos",
+                    names=", ".join(dict.fromkeys(path.name for path in result.missing_paths)),
+                )
+            )
+        if result.text_overflow or result.overflow_fields:
+            warnings.append(self._tr("text_overflow"))
+        return warnings
+
     def _render_preview(self) -> None:
         self._sync_document_text()
         try:
@@ -850,22 +867,64 @@ class PhotoEditorialWindow(QMainWindow):
                 self.document, QSize(PREVIEW_WIDTH, PREVIEW_HEIGHT)
             )
         except ValueError:
-            self.warning_label.setText(self._tr("select_article_photo"))
+            self.preview.clear_image(self._tr("select_article_photo"))
+            self.warning_label.clear()
+            self._set_image_output_available(False)
             self._apply_overflow_warnings(set())
             return
+        self._set_image_output_available(True)
         self.preview.set_image(result.image)
-        warnings: list[str] = []
-        if result.missing_paths:
-            warnings.append(
-                self._tr(
-                    "missing_photos",
-                    names=", ".join(path.name for path in result.missing_paths),
-                )
+        self.warning_label.setText("\n".join(self._render_warnings(result)))
+        self._apply_overflow_warnings(set(result.overflow_fields))
+
+    def _render_full_size(self) -> EditorialRenderResult | None:
+        self._sync_document_text()
+        try:
+            return self._renderer.render(self.document, PAGE_SIZE)
+        except ValueError:
+            QMessageBox.information(
+                self, self._tr("photo_selection_title"), self._tr("select_article_photo")
             )
-        if result.text_overflow:
-            warnings.append(self._tr("text_overflow"))
+            return None
+
+    def _show_full_resolution(self) -> None:
+        result = self._render_full_size()
+        if result is None:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self._tr("view_full_resolution"))
+        dialog.resize(min(self.width(), 1140), min(self.height(), 850))
+        layout = QVBoxLayout(dialog)
+        help_label = QLabel(self._tr("proof_help"))
+        help_label.setWordWrap(True)
+        layout.addWidget(help_label)
+        scroll = QScrollArea(dialog)
+        page = QLabel()
+        pixmap = QPixmap.fromImage(result.image)
+        pixmap.setDevicePixelRatio(dialog.devicePixelRatioF())
+        page.setPixmap(pixmap)
+        page.setFixedSize(pixmap.deviceIndependentSize().toSize())
+        scroll.setWidget(page)
+        layout.addWidget(scroll, 1)
+        close = QPushButton(self._tr("close_proof"))
+        close.clicked.connect(dialog.accept)
+        layout.addWidget(close, 0, Qt.AlignmentFlag.AlignRight)
+        dialog.exec()
+
+    def _confirm_image_output(self, result: EditorialRenderResult) -> bool:
+        warnings = self._render_warnings(result)
+        if not warnings:
+            return True
         self.warning_label.setText("\n".join(warnings))
         self._apply_overflow_warnings(set(result.overflow_fields))
+        choice = QMessageBox.warning(
+            self,
+            self._tr("output_warning_title"),
+            "\n".join([*warnings, "", self._tr("output_warning_continue")]),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return choice == QMessageBox.StandardButton.Yes
 
     def _apply_overflow_warnings(self, fields: set[str]) -> None:
         self._overflow_fields = fields
@@ -931,25 +990,17 @@ class PhotoEditorialWindow(QMainWindow):
         widget.setToolTip(self._tr("field_overflow") if warning else "")
 
     def _copy_to_clipboard(self) -> None:
-        self._sync_document_text()
-        try:
-            result = self._renderer.render(self.document, PAGE_SIZE)
-        except ValueError:
-            QMessageBox.information(
-                self, self._tr("photo_selection_title"), self._tr("select_article_photo")
-            )
+        result = self._render_full_size()
+        if result is None or not self._confirm_image_output(result):
             return
         QApplication.clipboard().setImage(result.image)
         self.status_label.setText(self._tr("copied_image"))
 
     def _save_png(self) -> None:
-        self._sync_document_text()
-        photos = self.document.included_photos()
-        if not photos:
-            QMessageBox.information(
-                self, self._tr("photo_selection_title"), self._tr("select_article_photo")
-            )
+        result = self._render_full_size()
+        if result is None or not self._confirm_image_output(result):
             return
+        photos = self.document.included_photos()
         initial_path = photos[0].source_path.parent / self._tr(
             "default_filename"
         )
@@ -958,6 +1009,7 @@ class PhotoEditorialWindow(QMainWindow):
             self._tr("save_dialog_title"),
             str(initial_path),
             self._tr("png_filter"),
+            options=QFileDialog.Option.DontConfirmOverwrite,
         )
         if not path_text:
             return
@@ -974,7 +1026,6 @@ class PhotoEditorialWindow(QMainWindow):
             )
             if choice != QMessageBox.StandardButton.Yes:
                 return
-        result = self._renderer.render(self.document, PAGE_SIZE)
         if not result.image.save(str(path), "PNG"):
             QMessageBox.critical(
                 self,
@@ -982,11 +1033,7 @@ class PhotoEditorialWindow(QMainWindow):
                 self._tr("save_failed_message", path=path),
             )
             return
-        QMessageBox.information(
-            self,
-            self._tr("save_complete_title"),
-            self._tr("save_complete_message", path=path),
-        )
+        self.status_label.setText(self._tr("save_complete_message", path=path))
 
     def _export_project(self) -> None:
         self._sync_document_text()
@@ -1042,6 +1089,7 @@ class PhotoEditorialWindow(QMainWindow):
         self.status_label.setText(self._tr("project_imported", path=path_text))
 
     def _apply_document(self, document: EditorialDocument) -> None:
+        self._last_layout_by_format.clear()
         self.document = document
         self.title_edit.setText(document.title)
         self.subtitle_edit.setText(document.subtitle)
@@ -1054,7 +1102,6 @@ class PhotoEditorialWindow(QMainWindow):
         self.body_font_combo.setCurrentFont(QFont(document.body_font_family))
         self.accent_font_combo.setCurrentFont(QFont(document.accent_font_family))
         self.publication_title_edit.setText(document.publication_title)
-        self.layout_seed_spin.setValue(document.layout_seed)
         format_id = format_for_template(document.template_id)
         for index in range(self.format_combo.count()):
             value = self.format_combo.itemData(index)

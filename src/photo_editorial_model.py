@@ -15,6 +15,7 @@ PHOTO_ESSAY_TEMPLATE_ID = "photo_essay_01"
 PHOTO_ESSAY_ASYMMETRIC_TEMPLATE_ID = "photo_essay_asymmetric_02"
 PROFILE_FEATURE_TEMPLATE_ID = "profile_feature_01"
 PROFILE_BANNER_TEMPLATE_ID = "profile_banner_02"
+PROFILE_ATLAS_TEMPLATE_ID = "profile_atlas_03"
 EDITORIAL_TEMPLATE_IDS = (
     MAGAZINE_FEATURE_TEMPLATE_ID,
     MAGAZINE_HERO_OVERLAY_TEMPLATE_ID,
@@ -25,6 +26,7 @@ EDITORIAL_TEMPLATE_IDS = (
     PHOTO_ESSAY_ASYMMETRIC_TEMPLATE_ID,
     PROFILE_FEATURE_TEMPLATE_ID,
     PROFILE_BANNER_TEMPLATE_ID,
+    PROFILE_ATLAS_TEMPLATE_ID,
 )
 MIN_EDITORIAL_PHOTOS = 1
 
@@ -92,7 +94,7 @@ class EditorialDocument:
     profile_fields: list[EditorialProfileField] = field(default_factory=list)
     pull_quote: str = ""
     template_id: str = MAGAZINE_FEATURE_TEMPLATE_ID
-    layout_seed: int = 0
+    layout_seed: int = 0  # Legacy edit-file data; no longer used to choose a layout.
     font_family: str = "Noto Sans JP"
     title_font_family: str = "Noto Serif JP"
     body_font_family: str = "Noto Sans JP"

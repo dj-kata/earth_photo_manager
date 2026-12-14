@@ -4,12 +4,13 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QColor, QImage
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QLabel, QMessageBox, QScrollArea
 
 from src.models import ImageFile
 from src.photo_editorial_model import (
@@ -19,7 +20,9 @@ from src.photo_editorial_model import (
     EditorialProfileField,
     EditorialSection,
     MAGAZINE_FEATURE_TEMPLATE_ID,
+    NEWSPAPER_ARTICLE_TEMPLATE_ID,
     NEWSPAPER_MOSAIC_TEMPLATE_ID,
+    PROFILE_ATLAS_TEMPLATE_ID,
     PROFILE_BANNER_TEMPLATE_ID,
     PROFILE_FEATURE_TEMPLATE_ID,
 )
@@ -36,8 +39,10 @@ from src.photo_editorial_layout import (
 from src.photo_editorial_renderer import (
     OUTPUT_DOTS_PER_METER,
     PAGE_HEIGHT,
+    PAGE_SIZE,
     PAGE_WIDTH,
     PhotoEditorialRenderer,
+    profile_atlas_hero_rect,
 )
 from src.photo_editorial_window import PhotoEditorialWindow
 
@@ -103,11 +108,106 @@ class PhotoEditorialRendererTest(unittest.TestCase):
         self.assertEqual(result.missing_paths, [missing_path])
         self.assertFalse(result.image.isNull())
 
+    def test_revalidated_photo_cache_reports_deleted_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            source = self._make_photo(directory, "source.png", "#222222")
+            document = EditorialDocument(photos=[EditorialPhoto(source)])
+            renderer = PhotoEditorialRenderer()
+            self.assertEqual(renderer.render(document).missing_paths, [])
+            source.unlink()
+            self.assertEqual(renderer.render(document).missing_paths, [source])
+
+    def test_editor_output_stays_visible_and_clears_empty_preview(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            source = self._make_photo(directory, "source.png", "#588157")
+            window = PhotoEditorialWindow([ImageFile(path=source, root=directory)], {})
+            self.addCleanup(window.close)
+            controls = window.findChild(QScrollArea)
+            self.assertIsNotNone(controls)
+            for button in (window.copy_button, window.save_button, window.proof_button):
+                self.assertFalse(controls.isAncestorOf(button))
+                self.assertTrue(button.isEnabled())
+            window.photo_list.item(0).setCheckState(Qt.CheckState.Unchecked)
+            window._render_preview()
+            self.assertIsNone(window.preview._image)
+            self.assertEqual(window.preview.text(), "select_article_photo")
+            for button in (window.copy_button, window.save_button, window.proof_button):
+                self.assertFalse(button.isEnabled())
+            self.assertTrue(window.export_button.isEnabled())
+            window.photo_list.item(0).setCheckState(Qt.CheckState.Checked)
+            window._render_preview()
+            self.assertTrue(window.save_button.isEnabled())
+            self.assertFalse(window.preview._image.isNull())
+
+    def test_full_resolution_proof_contains_output_size_pixmap(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            source = self._make_photo(directory, "source.png", "#588157")
+            window = PhotoEditorialWindow([ImageFile(path=source, root=directory)], {})
+            self.addCleanup(window.close)
+
+            calls = []
+
+            def verify_dialog(dialog: QDialog) -> int:
+                calls.append(dialog)
+                preview = dialog.findChild(QScrollArea).widget()
+                self.assertIsInstance(preview, QLabel)
+                self.assertEqual(preview.pixmap().size(), PAGE_SIZE)
+                return QDialog.DialogCode.Accepted
+
+            with patch.object(QDialog, "exec", new=verify_dialog):
+                window._show_full_resolution()
+            self.assertEqual(len(calls), 1)
+
+    def test_output_checks_missing_image_before_save_or_clipboard(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            source = self._make_photo(directory, "source.png", "#588157")
+            window = PhotoEditorialWindow(
+                [ImageFile(path=source, root=directory)],
+                {"missing_photos": "Missing: {names}"},
+            )
+            self.addCleanup(window.close)
+            source.unlink()
+            with (
+                patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.No) as warning,
+                patch.object(QFileDialog, "getSaveFileName") as choose_file,
+                patch.object(QApplication, "clipboard") as clipboard,
+            ):
+                window.save_button.click()
+                window.copy_button.click()
+            self.assertEqual(warning.call_count, 2)
+            self.assertIn("Missing: source.png", warning.call_args.args[2])
+            choose_file.assert_not_called()
+            clipboard.assert_not_called()
+
+    def test_editor_saves_real_full_size_png_after_preflight(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            source = self._make_photo(directory, "source.png", "#588157")
+            output = directory / "article.png"
+            window = PhotoEditorialWindow(
+                [ImageFile(path=source, root=directory)], {"save_complete_message": "Saved {path}"}
+            )
+            self.addCleanup(window.close)
+            with (
+                patch.object(QFileDialog, "getSaveFileName", return_value=(str(output), "")),
+                patch.object(QMessageBox, "warning") as warning,
+            ):
+                window.save_button.click()
+            warning.assert_not_called()
+            saved = QImage(str(output))
+            self.assertEqual(saved.size(), PAGE_SIZE)
+            self.assertEqual(saved.dotsPerMeterX(), OUTPUT_DOTS_PER_METER)
+            self.assertEqual(window.status_label.text(), f"Saved {output}")
+
     def test_rejects_unsupported_photo_count(self) -> None:
         with self.assertRaises(ValueError):
             PhotoEditorialRenderer().render(EditorialDocument())
 
-    def test_all_eight_templates_render_the_same_document(self) -> None:
+    def test_all_templates_render_the_same_document(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             directory = Path(temporary_directory)
             source = self._make_photo(directory, "templates.png", "#457b9d")
@@ -139,7 +239,7 @@ class PhotoEditorialRendererTest(unittest.TestCase):
                     self.assertEqual(result.missing_paths, [])
                     self.assertFalse(result.text_overflow)
 
-    def test_each_format_has_two_distinct_layouts(self) -> None:
+    def test_each_format_has_distinct_layouts(self) -> None:
         for format_id in (
             FORMAT_MAGAZINE,
             FORMAT_NEWSPAPER,
@@ -148,7 +248,7 @@ class PhotoEditorialRendererTest(unittest.TestCase):
         ):
             with self.subTest(format_id=format_id):
                 layouts = layouts_for_format(format_id)
-                expected_count = 3 if format_id == FORMAT_NEWSPAPER else 2
+                expected_count = 3 if format_id in (FORMAT_NEWSPAPER, FORMAT_PROFILE) else 2
                 self.assertEqual(len(layouts), expected_count)
                 self.assertEqual(
                     len({layout.template_id for layout in layouts}), expected_count
@@ -156,32 +256,36 @@ class PhotoEditorialRendererTest(unittest.TestCase):
         self.assertEqual(max_photos_for_template(PROFILE_FEATURE_TEMPLATE_ID), 5)
         self.assertEqual(max_photos_for_template(PROFILE_BANNER_TEMPLATE_ID), 7)
 
-    def test_layout_selection_is_reproducible_and_can_exclude_current(self) -> None:
-        selected = select_layout(
-            FORMAT_MAGAZINE,
-            photo_count=3,
-            text_length=240,
-            hero_aspect=1.5,
-            seed=17,
-        )
-        repeated = select_layout(
-            FORMAT_MAGAZINE,
-            photo_count=3,
-            text_length=240,
-            hero_aspect=1.5,
-            seed=17,
-        )
-        alternative = select_layout(
-            FORMAT_MAGAZINE,
-            photo_count=3,
-            text_length=240,
-            hero_aspect=1.5,
-            seed=18,
-            exclude_template_id=selected,
-        )
+    def test_layout_recommendation_and_explicit_layout_cycle(self) -> None:
+        options = dict(photo_count=3, text_length=240, hero_aspect=1.5)
+        self.assertEqual(select_layout(FORMAT_MAGAZINE, **options), MAGAZINE_FEATURE_TEMPLATE_ID)
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            source = self._make_photo(directory, "source.png", "#52796f")
+            window = PhotoEditorialWindow([ImageFile(path=source, root=directory)], {})
+            self.addCleanup(window.close)
+            window.document.layout_seed = 42
+            newspaper = window.format_combo.findData(NEWSPAPER_ARTICLE_TEMPLATE_ID)
+            window.format_combo.setCurrentIndex(newspaper)
+            first = window.document.template_id
+            visited = [first]
+            for _ in range(2):
+                window.another_layout_button.click()
+                visited.append(window.document.template_id)
+            self.assertEqual(set(visited), {spec.template_id for spec in layouts_for_format(FORMAT_NEWSPAPER)})
+            window.another_layout_button.click()
+            self.assertEqual(window.document.template_id, first)
+            self.assertEqual(window.document.to_dict()["layout_seed"], 42)
 
-        self.assertEqual(selected, repeated)
-        self.assertNotEqual(selected, alternative)
+    def test_legacy_seed_does_not_change_output_pixels(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            source = self._make_photo(directory, "source.png", "#52796f")
+            document = EditorialDocument(photos=[EditorialPhoto(source)], title="森の一日")
+            renderer = PhotoEditorialRenderer()
+            before = renderer.render(document, QSize(310, 439)).image
+            document.layout_seed = 42
+            self.assertEqual(before, renderer.render(document, QSize(310, 439)).image)
 
     def test_long_japanese_title_renders_in_all_layouts(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -216,12 +320,74 @@ class PhotoEditorialRendererTest(unittest.TestCase):
                     EditorialSection("最近の様子", "最近のエピソードを紹介します。"),
                 ],
             )
-            for template_id in (PROFILE_FEATURE_TEMPLATE_ID, PROFILE_BANNER_TEMPLATE_ID):
+            for template_id in (PROFILE_FEATURE_TEMPLATE_ID, PROFILE_BANNER_TEMPLATE_ID, PROFILE_ATLAS_TEMPLATE_ID):
                 with self.subTest(template_id=template_id):
                     document.template_id = template_id
                     result = PhotoEditorialRenderer().render(document, QSize(310, 439))
                     self.assertFalse(result.image.isNull())
                     self.assertFalse(result.text_overflow)
+
+    def test_atlas_uses_orientation_matched_hero_and_crop_frame(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            for name, size, expected_wide in (
+                ("landscape.png", QSize(960, 600), True),
+                ("portrait.png", QSize(600, 960), False),
+            ):
+                with self.subTest(name=name):
+                    source = directory / name
+                    image = QImage(size, QImage.Format.Format_RGB32)
+                    image.fill(QColor("#457b9d"))
+                    self.assertTrue(image.save(str(source)))
+                    rect = profile_atlas_hero_rect(source)
+                    self.assertEqual(rect.width() > rect.height(), expected_wide)
+                    doc = EditorialDocument(template_id=PROFILE_ATLAS_TEMPLATE_ID, photos=[EditorialPhoto(source)])
+                    rendered = PhotoEditorialRenderer().render(doc, QSize(620, 877))
+                    self.assertFalse(rendered.text_overflow)
+                    self.assertEqual(rendered.missing_paths, [])
+                    self.assertEqual(rendered.image.pixelColor(310, 280).name(), "#457b9d")
+                    window = PhotoEditorialWindow([ImageFile(path=source, root=directory)], {})
+                    try:
+                        window._apply_document(doc)
+                        self.assertAlmostEqual(
+                            window._crop_target_aspect(doc.photos[0]), rect.width() / rect.height()
+                        )
+                    finally:
+                        window.close()
+
+    def test_atlas_copy_matches_png_and_preserves_legacy_document(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            source = self._make_photo(directory, "source.png", "#588157")
+            output = directory / "atlas.png"
+            window = PhotoEditorialWindow(
+                [ImageFile(path=source, root=directory)], {"save_complete_message": "Saved {path}"}
+            )
+            self.addCleanup(window.close)
+            previous = EditorialDocument(
+                template_id=PROFILE_BANNER_TEMPLATE_ID, layout_seed=87,
+                photos=[EditorialPhoto(source)], title="北の森から来た、木登り好きのマメ",
+                profile_fields=[EditorialProfileField(f"項目{i+1}", f"値{i+1}") for i in range(8)],
+            )
+            window._apply_document(previous)
+            self.assertEqual(window.document.template_id, PROFILE_BANNER_TEMPLATE_ID)
+            window.another_layout_button.click()
+            self.assertEqual(window.document.template_id, PROFILE_ATLAS_TEMPLATE_ID)
+            restored = EditorialDocument.from_dict(window.document.to_dict())
+            self.assertEqual(restored.template_id, PROFILE_ATLAS_TEMPLATE_ID)
+            self.assertEqual(restored.layout_seed, 87)
+            self.assertEqual(len(restored.profile_fields), 8)
+            with (
+                patch.object(QFileDialog, "getSaveFileName", return_value=(str(output), "")),
+                patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.No) as warning,
+                patch.object(QApplication, "clipboard") as clipboard,
+            ):
+                window._save_png()
+                window._copy_to_clipboard()
+            warning.assert_not_called()
+            self.assertEqual(QImage(str(output)).size(), PAGE_SIZE)
+            copied = clipboard.return_value.setImage.call_args.args[0]
+            self.assertEqual(copied, QImage(str(output)).convertToFormat(copied.format()))
 
     def test_profile_renders_fields_and_multiple_sections(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -333,6 +499,7 @@ class PhotoEditorialRendererTest(unittest.TestCase):
             window.title_edit.setText("保持するタイトル")
             profile_index = window.format_combo.findData(PROFILE_FEATURE_TEMPLATE_ID)
             window.format_combo.setCurrentIndex(profile_index)
+            window.layout_combo.setCurrentIndex(window.layout_combo.findData(PROFILE_FEATURE_TEMPLATE_ID))
             for label, value in (("生年月日", "2018年"), ("性別", "メス")):
                 window._add_profile_field()
                 row = window.profile_table.rowCount() - 1
