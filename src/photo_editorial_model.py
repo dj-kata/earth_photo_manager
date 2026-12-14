@@ -92,7 +92,7 @@ class EditorialDocument:
     profile_fields: list[EditorialProfileField] = field(default_factory=list)
     pull_quote: str = ""
     template_id: str = MAGAZINE_FEATURE_TEMPLATE_ID
-    layout_seed: int = 0
+    layout_seed: int = 0  # Legacy edit-file data; no longer used to choose a layout.
     font_family: str = "Noto Sans JP"
     title_font_family: str = "Noto Serif JP"
     body_font_family: str = "Noto Sans JP"

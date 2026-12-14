@@ -24,7 +24,6 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
-    QSpinBox,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -179,9 +178,6 @@ class PhotoEditorialWindow(QMainWindow):
             self._tr("format_profile"), PROFILE_FEATURE_TEMPLATE_ID
         )
         self.layout_combo = QComboBox()
-        self.layout_seed_spin = QSpinBox()
-        self.layout_seed_spin.setRange(0, 999999)
-        self.layout_seed_spin.setValue(self.document.layout_seed)
         self.another_layout_button = QPushButton(self._tr("another_layout"))
         self._populate_layout_combo(FORMAT_MAGAZINE, self.document.template_id)
         self.title_font_combo = QFontComboBox()
@@ -313,11 +309,10 @@ class PhotoEditorialWindow(QMainWindow):
         form = QFormLayout(group)
         self.basic_form = form
         form.addRow(self._tr("format"), self.format_combo)
-        form.addRow(self._tr("layout"), self.layout_combo)
-        seed_row = QHBoxLayout()
-        seed_row.addWidget(self.layout_seed_spin)
-        seed_row.addWidget(self.another_layout_button)
-        form.addRow(self._tr("layout_seed"), seed_row)
+        layout_row = QHBoxLayout()
+        layout_row.addWidget(self.layout_combo, 1)
+        layout_row.addWidget(self.another_layout_button)
+        form.addRow(self._tr("layout"), layout_row)
         form.addRow(self._tr("title_font"), self.title_font_combo)
         form.addRow(self._tr("body_font"), self.body_font_combo)
         form.addRow(self._tr("accent_font"), self.accent_font_combo)
@@ -386,7 +381,6 @@ class PhotoEditorialWindow(QMainWindow):
     def _connect_signals(self) -> None:
         self.format_combo.currentIndexChanged.connect(self._format_changed)
         self.layout_combo.currentIndexChanged.connect(self._layout_changed)
-        self.layout_seed_spin.valueChanged.connect(self._layout_seed_changed)
         self.title_font_combo.currentFontChanged.connect(self._schedule_preview)
         self.body_font_combo.currentFontChanged.connect(self._schedule_preview)
         self.accent_font_combo.currentFontChanged.connect(self._schedule_preview)
@@ -754,29 +748,18 @@ class PhotoEditorialWindow(QMainWindow):
             self._update_format_visibility()
             self._schedule_preview()
 
-    def _layout_seed_changed(self, seed: int) -> None:
-        self.document.layout_seed = seed
-
     def _choose_another_layout(self) -> None:
-        current_id = self.document.template_id
-        format_id = format_for_template(current_id)
-        self.layout_seed_spin.setValue(self.layout_seed_spin.value() + 1)
-        template_id = self._select_layout(format_id, exclude_template_id=current_id)
-        index = self.layout_combo.findData(template_id)
-        if index >= 0:
-            self.layout_combo.setCurrentIndex(index)
+        count = self.layout_combo.count()
+        if count > 1:
+            self.layout_combo.setCurrentIndex((self.layout_combo.currentIndex() + 1) % count)
 
-    def _select_layout(
-        self, format_id: str, exclude_template_id: str | None = None
-    ) -> str:
+    def _select_layout(self, format_id: str) -> str:
         self._sync_document_text()
         return select_layout(
             format_id,
             photo_count=len(self.document.included_photos()),
             text_length=self._content_length(),
             hero_aspect=self._hero_aspect(),
-            seed=self.document.layout_seed,
-            exclude_template_id=exclude_template_id,
         )
 
     def _content_length(self) -> int:
@@ -1110,7 +1093,6 @@ class PhotoEditorialWindow(QMainWindow):
         self.body_font_combo.setCurrentFont(QFont(document.body_font_family))
         self.accent_font_combo.setCurrentFont(QFont(document.accent_font_family))
         self.publication_title_edit.setText(document.publication_title)
-        self.layout_seed_spin.setValue(document.layout_seed)
         format_id = format_for_template(document.template_id)
         for index in range(self.format_combo.count()):
             value = self.format_combo.itemData(index)

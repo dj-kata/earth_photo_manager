@@ -20,6 +20,7 @@ from src.photo_editorial_model import (
     EditorialProfileField,
     EditorialSection,
     MAGAZINE_FEATURE_TEMPLATE_ID,
+    NEWSPAPER_ARTICLE_TEMPLATE_ID,
     NEWSPAPER_MOSAIC_TEMPLATE_ID,
     PROFILE_BANNER_TEMPLATE_ID,
     PROFILE_FEATURE_TEMPLATE_ID,
@@ -253,32 +254,36 @@ class PhotoEditorialRendererTest(unittest.TestCase):
         self.assertEqual(max_photos_for_template(PROFILE_FEATURE_TEMPLATE_ID), 5)
         self.assertEqual(max_photos_for_template(PROFILE_BANNER_TEMPLATE_ID), 7)
 
-    def test_layout_selection_is_reproducible_and_can_exclude_current(self) -> None:
-        selected = select_layout(
-            FORMAT_MAGAZINE,
-            photo_count=3,
-            text_length=240,
-            hero_aspect=1.5,
-            seed=17,
-        )
-        repeated = select_layout(
-            FORMAT_MAGAZINE,
-            photo_count=3,
-            text_length=240,
-            hero_aspect=1.5,
-            seed=17,
-        )
-        alternative = select_layout(
-            FORMAT_MAGAZINE,
-            photo_count=3,
-            text_length=240,
-            hero_aspect=1.5,
-            seed=18,
-            exclude_template_id=selected,
-        )
+    def test_layout_recommendation_and_explicit_layout_cycle(self) -> None:
+        options = dict(photo_count=3, text_length=240, hero_aspect=1.5)
+        self.assertEqual(select_layout(FORMAT_MAGAZINE, **options), MAGAZINE_FEATURE_TEMPLATE_ID)
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            source = self._make_photo(directory, "source.png", "#52796f")
+            window = PhotoEditorialWindow([ImageFile(path=source, root=directory)], {})
+            self.addCleanup(window.close)
+            window.document.layout_seed = 42
+            newspaper = window.format_combo.findData(NEWSPAPER_ARTICLE_TEMPLATE_ID)
+            window.format_combo.setCurrentIndex(newspaper)
+            first = window.document.template_id
+            visited = [first]
+            for _ in range(2):
+                window.another_layout_button.click()
+                visited.append(window.document.template_id)
+            self.assertEqual(set(visited), {spec.template_id for spec in layouts_for_format(FORMAT_NEWSPAPER)})
+            window.another_layout_button.click()
+            self.assertEqual(window.document.template_id, first)
+            self.assertEqual(window.document.to_dict()["layout_seed"], 42)
 
-        self.assertEqual(selected, repeated)
-        self.assertNotEqual(selected, alternative)
+    def test_legacy_seed_does_not_change_output_pixels(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            source = self._make_photo(directory, "source.png", "#52796f")
+            document = EditorialDocument(photos=[EditorialPhoto(source)], title="森の一日")
+            renderer = PhotoEditorialRenderer()
+            before = renderer.render(document, QSize(310, 439)).image
+            document.layout_seed = 42
+            self.assertEqual(before, renderer.render(document, QSize(310, 439)).image)
 
     def test_long_japanese_title_renders_in_all_layouts(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

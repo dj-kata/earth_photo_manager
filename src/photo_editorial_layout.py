@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import random
 
 from src.photo_editorial_model import (
     MAGAZINE_FEATURE_TEMPLATE_ID,
@@ -197,16 +196,10 @@ def select_layout(
     photo_count: int,
     text_length: int,
     hero_aspect: float,
-    seed: int,
-    exclude_template_id: str | None = None,
 ) -> str:
-    """入力の密度に合う構図を、同じseedなら同じ結果になるよう選ぶ。"""
+    """入力に合う構図を選ぶ。同点は構図一覧の順で決める。"""
 
-    candidates = list(layouts_for_format(format_id))
-    if exclude_template_id and len(candidates) > 1:
-        candidates = [
-            spec for spec in candidates if spec.template_id != exclude_template_id
-        ]
+    candidates = layouts_for_format(format_id)
     density = content_density(text_length)
     scored: list[tuple[int, LayoutSpec]] = []
     for spec in candidates:
@@ -222,6 +215,4 @@ def select_layout(
         if "columns" in spec.template_id and text_length >= 400:
             score += 2
         scored.append((score, spec))
-    best_score = max(score for score, _spec in scored)
-    best = [spec for score, spec in scored if score == best_score]
-    return random.Random(seed).choice(best).template_id
+    return max(scored, key=lambda item: item[0])[1].template_id
