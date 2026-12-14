@@ -4,12 +4,13 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QColor, QImage
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QLabel, QMessageBox, QScrollArea
 
 from src.models import ImageFile
 from src.photo_editorial_model import (
@@ -36,6 +37,7 @@ from src.photo_editorial_layout import (
 from src.photo_editorial_renderer import (
     OUTPUT_DOTS_PER_METER,
     PAGE_HEIGHT,
+    PAGE_SIZE,
     PAGE_WIDTH,
     PhotoEditorialRenderer,
 )
@@ -102,6 +104,101 @@ class PhotoEditorialRendererTest(unittest.TestCase):
 
         self.assertEqual(result.missing_paths, [missing_path])
         self.assertFalse(result.image.isNull())
+
+    def test_revalidated_photo_cache_reports_deleted_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            source = self._make_photo(directory, "source.png", "#222222")
+            document = EditorialDocument(photos=[EditorialPhoto(source)])
+            renderer = PhotoEditorialRenderer()
+            self.assertEqual(renderer.render(document).missing_paths, [])
+            source.unlink()
+            self.assertEqual(renderer.render(document).missing_paths, [source])
+
+    def test_editor_output_stays_visible_and_clears_empty_preview(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            source = self._make_photo(directory, "source.png", "#588157")
+            window = PhotoEditorialWindow([ImageFile(path=source, root=directory)], {})
+            self.addCleanup(window.close)
+            controls = window.findChild(QScrollArea)
+            self.assertIsNotNone(controls)
+            for button in (window.copy_button, window.save_button, window.proof_button):
+                self.assertFalse(controls.isAncestorOf(button))
+                self.assertTrue(button.isEnabled())
+            window.photo_list.item(0).setCheckState(Qt.CheckState.Unchecked)
+            window._render_preview()
+            self.assertIsNone(window.preview._image)
+            self.assertEqual(window.preview.text(), "select_article_photo")
+            for button in (window.copy_button, window.save_button, window.proof_button):
+                self.assertFalse(button.isEnabled())
+            self.assertTrue(window.export_button.isEnabled())
+            window.photo_list.item(0).setCheckState(Qt.CheckState.Checked)
+            window._render_preview()
+            self.assertTrue(window.save_button.isEnabled())
+            self.assertFalse(window.preview._image.isNull())
+
+    def test_full_resolution_proof_contains_output_size_pixmap(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            source = self._make_photo(directory, "source.png", "#588157")
+            window = PhotoEditorialWindow([ImageFile(path=source, root=directory)], {})
+            self.addCleanup(window.close)
+
+            calls = []
+
+            def verify_dialog(dialog: QDialog) -> int:
+                calls.append(dialog)
+                preview = dialog.findChild(QScrollArea).widget()
+                self.assertIsInstance(preview, QLabel)
+                self.assertEqual(preview.pixmap().size(), PAGE_SIZE)
+                return QDialog.DialogCode.Accepted
+
+            with patch.object(QDialog, "exec", new=verify_dialog):
+                window._show_full_resolution()
+            self.assertEqual(len(calls), 1)
+
+    def test_output_checks_missing_image_before_save_or_clipboard(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            source = self._make_photo(directory, "source.png", "#588157")
+            window = PhotoEditorialWindow(
+                [ImageFile(path=source, root=directory)],
+                {"missing_photos": "Missing: {names}"},
+            )
+            self.addCleanup(window.close)
+            source.unlink()
+            with (
+                patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.No) as warning,
+                patch.object(QFileDialog, "getSaveFileName") as choose_file,
+                patch.object(QApplication, "clipboard") as clipboard,
+            ):
+                window.save_button.click()
+                window.copy_button.click()
+            self.assertEqual(warning.call_count, 2)
+            self.assertIn("Missing: source.png", warning.call_args.args[2])
+            choose_file.assert_not_called()
+            clipboard.assert_not_called()
+
+    def test_editor_saves_real_full_size_png_after_preflight(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            source = self._make_photo(directory, "source.png", "#588157")
+            output = directory / "article.png"
+            window = PhotoEditorialWindow(
+                [ImageFile(path=source, root=directory)], {"save_complete_message": "Saved {path}"}
+            )
+            self.addCleanup(window.close)
+            with (
+                patch.object(QFileDialog, "getSaveFileName", return_value=(str(output), "")),
+                patch.object(QMessageBox, "warning") as warning,
+            ):
+                window.save_button.click()
+            warning.assert_not_called()
+            saved = QImage(str(output))
+            self.assertEqual(saved.size(), PAGE_SIZE)
+            self.assertEqual(saved.dotsPerMeterX(), OUTPUT_DOTS_PER_METER)
+            self.assertEqual(window.status_label.text(), f"Saved {output}")
 
     def test_rejects_unsupported_photo_count(self) -> None:
         with self.assertRaises(ValueError):
