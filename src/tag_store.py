@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import csv
+from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
 import json
@@ -54,6 +56,40 @@ class DuplicateCategoryError(ValueError):
 
 class DuplicateTagError(ValueError):
     pass
+
+
+def append_image_tags_to_database(
+    database_path: Path,
+    paths: tuple[str, ...],
+    tag_ids: tuple[str, ...],
+    progress: Callable[[int], None],
+) -> dict[str, list[str]]:
+    """Append only missing tags, atomically, using a worker-owned connection."""
+    paths = tuple(dict.fromkeys(paths))
+    changes: dict[str, list[str]] = {}
+    with closing(sqlite3.connect(str(database_path))) as connection:
+        connection.execute("PRAGMA foreign_keys = ON")
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            valid_ids = {row[0] for row in connection.execute("SELECT id FROM tags")}
+            tags = tuple(dict.fromkeys(tag for tag in tag_ids if tag in valid_ids))
+            for count, path in enumerate(paths, start=1):
+                previous = connection.execute(
+                    "SELECT tag_id, position FROM image_tags WHERE path = ? ORDER BY position",
+                    (path,),
+                ).fetchall()
+                existing = [tag for tag, _position in previous]
+                new = [tag for tag in tags if tag not in existing]
+                if new:
+                    start = previous[-1][1] + 1 if previous else 0
+                    connection.executemany(
+                        "INSERT INTO image_tags (path, tag_id, position) VALUES (?, ?, ?)",
+                        ((path, tag, pos) for pos, tag in enumerate(new, start)),
+                    )
+                    changes[path] = [*existing, *new]
+                if count % 64 == 0 and count < len(paths):
+                    progress(count)
+    return changes
 
 
 class TagStore:
