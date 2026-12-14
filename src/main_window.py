@@ -6,6 +6,7 @@ from datetime import datetime
 import math
 import os
 from pathlib import Path
+from time import perf_counter
 from typing import Callable
 
 from PySide6.QtCore import (
@@ -147,6 +148,7 @@ def _thumbnail_prefetch_radius() -> int:
 THUMBNAIL_WORKER_COUNT = _thumbnail_worker_count()
 THUMBNAIL_PREFETCH_RADIUS = _thumbnail_prefetch_radius()
 THUMBNAIL_POLL_INTERVAL_MS = 100
+THUMBNAIL_SCAN_BUDGET_SECONDS = 0.006
 THUMBNAIL_UI_UPDATE_INTERVAL_MS = 50
 THUMBNAIL_UI_UPDATES_PER_TICK = 12
 THUMBNAIL_VISIBLE_PRIORITY_DELAY_MS = 80
@@ -2039,6 +2041,9 @@ class MainWindow(QMainWindow):
         self.thumbnail_scroll_direction = 0
         self.thumbnail_last_scroll_value = 0
         self.related_tag_candidates_cache: list[Tag] | None = None
+        self.thumbnail_scan_timer = QTimer(self)
+        self.thumbnail_scan_timer.setSingleShot(True)
+        self.thumbnail_scan_timer.timeout.connect(self._start_next_thumbnail_job)
         self.thumbnail_poll_timer = QTimer(self)
         self.thumbnail_poll_timer.setInterval(THUMBNAIL_POLL_INTERVAL_MS)
         self.thumbnail_poll_timer.timeout.connect(self._poll_thumbnail_futures)
@@ -2048,9 +2053,6 @@ class MainWindow(QMainWindow):
         self.thumbnail_update_timer.timeout.connect(self._flush_thumbnail_updates)
         self.thumbnail_visible_priority_timer = QTimer(self)
         self.thumbnail_visible_priority_timer.setSingleShot(True)
-        self.thumbnail_visible_priority_timer.setInterval(
-            THUMBNAIL_VISIBLE_PRIORITY_DELAY_MS
-        )
         self.thumbnail_visible_priority_timer.timeout.connect(
             self._prioritize_visible_thumbnails
         )
@@ -3155,7 +3157,9 @@ class MainWindow(QMainWindow):
                 self._scroll_file_list_to_top()
         if self._should_create_thumbnails_for_entire_folder():
             self._start_thumbnail_loading(image_paths, prioritize=True)
-        self._schedule_visible_thumbnail_priority()
+        # Start the first screen on the next event loop turn, without scroll debounce.
+        if self.file_list.count():
+            self.thumbnail_visible_priority_timer.start(0)
 
     def _restore_file_list_view_state(
         self,
@@ -3813,7 +3817,7 @@ class MainWindow(QMainWindow):
             )
             self.thumbnail_last_scroll_value = scroll_value
         if self.file_list.count():
-            self.thumbnail_visible_priority_timer.start()
+            self.thumbnail_visible_priority_timer.start(THUMBNAIL_VISIBLE_PRIORITY_DELAY_MS)
 
     def _prioritize_visible_thumbnails(self) -> None:
         self._refresh_visible_thumbnail_icons()
@@ -3952,6 +3956,8 @@ class MainWindow(QMainWindow):
         return visible_items
 
     def _start_next_thumbnail_job(self) -> None:
+        self.thumbnail_scan_timer.stop()
+        deadline = perf_counter() + THUMBNAIL_SCAN_BUDGET_SECONDS
         while (
             self.thumbnail_queue
             and len(self.thumbnail_futures) < THUMBNAIL_WORKER_COUNT
@@ -3960,6 +3966,10 @@ class MainWindow(QMainWindow):
             source_key = str(image_path)
             if self._known_thumbnail_path_for(image_path):
                 self.thumbnail_queued_paths.discard(source_key)
+                # Cache hits never fill worker slots. Yield even on a fully cached folder.
+                if self.thumbnail_queue and perf_counter() >= deadline:
+                    self.thumbnail_scan_timer.start(1)
+                    break
                 continue
             future = self.thumbnail_executor.submit(
                 create_thumbnail_file_for_cache_dir,
@@ -3983,6 +3993,7 @@ class MainWindow(QMainWindow):
         self.thumbnail_queued_paths.clear()
         self.pending_thumbnail_updates.clear()
         self.thumbnail_poll_timer.stop()
+        self.thumbnail_scan_timer.stop()
         self.thumbnail_update_timer.stop()
         self.thumbnail_visible_priority_timer.stop()
         if clear_saved_queue:
@@ -5660,6 +5671,8 @@ class MainWindow(QMainWindow):
         candidate_ids: set[str] = set()
         for image in images:
             for tag_id in self.tag_store.image_tag_ids(image.path):
+                if tag_id in assigned_tag_ids:
+                    continue
                 tag = self.tag_store.tag_by_id(tag_id)
                 if tag is None:
                     continue
