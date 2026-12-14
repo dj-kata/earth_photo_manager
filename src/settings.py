@@ -5,6 +5,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QPoint, QSettings
 
+from src.photo_order import PhotoOrder
 from src.app_paths import settings_path, tag_database_path
 
 
@@ -234,6 +235,16 @@ class AppSettings:
 
     def set_center_splitter_state(self, state: QByteArray) -> None:
         self._settings.setValue("center_splitter_state", state)
+
+    def photo_order(self) -> PhotoOrder:
+        value = self._settings.value("photo_order", PhotoOrder.OLDEST.value, str)
+        try:
+            return PhotoOrder(value)
+        except ValueError:
+            return PhotoOrder.OLDEST
+
+    def set_photo_order(self, order: PhotoOrder) -> None:
+        self._settings.setValue("photo_order", order.value)
 
     def thumbnail_generation_mode(self) -> str:
         value = self._settings.value(

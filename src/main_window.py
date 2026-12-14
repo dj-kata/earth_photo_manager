@@ -5,6 +5,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 import math
 import os
+from stat import S_ISREG
 from pathlib import Path
 from time import perf_counter
 from typing import Callable
@@ -88,6 +89,7 @@ from src.photo_editorial_model import MIN_EDITORIAL_PHOTOS
 from src.photo_editorial_window import PhotoEditorialWindow
 from src.raw_development_window import RawDevelopmentWindow
 from src.app_paths import data_dir, thumbnail_dir
+from src.photo_order import PhotoOrder, creation_ns, ordered_paths
 from src.settings import (
     AppSettings,
     CopyBehaviorSettings,
@@ -395,7 +397,14 @@ TRANSLATIONS = {
         "slideshow_transition_cut": "Cut",
         "slideshow_loop": "Loop playback",
         "tag_settings": "Tag Settings",
-        "thumbnail_settings": "Thumbnail Settings",
+        "thumbnail_settings": "Photos and thumbnails",
+        "photo_order": "Sort photos by",
+        "created_asc": "Date created (oldest first)",
+        "created_desc": "Date created (newest first)",
+        "name_asc": "File name (A–Z)",
+        "name_desc": "File name (Z–A)",
+        "created_at": "Date created",
+        "date_unavailable": "Unavailable",
         "file_delete_settings": "File Delete",
         "file_delete_mode": "When deleting files",
         "file_delete_mode_trash": "Move to Trash",
@@ -694,7 +703,14 @@ TRANSLATIONS = {
         "slideshow_transition_cut": "カット",
         "slideshow_loop": "ループ再生",
         "tag_settings": "タグ設定",
-        "thumbnail_settings": "サムネイル設定",
+        "thumbnail_settings": "写真一覧とサムネイル",
+        "photo_order": "写真の並び順",
+        "created_asc": "作成日時（古い順）",
+        "created_desc": "作成日時（新しい順）",
+        "name_asc": "ファイル名（昇順）",
+        "name_desc": "ファイル名（降順）",
+        "created_at": "作成日時",
+        "date_unavailable": "取得できません",
         "file_delete_settings": "ファイル削除",
         "file_delete_mode": "ファイル削除時",
         "file_delete_mode_trash": "ゴミ箱に移動",
@@ -906,6 +922,7 @@ class SettingsDialog(QDialog):
     def __init__(
         self,
         thumbnail_generation_mode: str,
+        photo_order: PhotoOrder,
         categories: list[TagCategory],
         tags: list[Tag],
         related_tag_source_category_ids: set[str],
@@ -946,6 +963,12 @@ class SettingsDialog(QDialog):
         if not QColor(self.current_date_stamp_outline_color).isValid():
             self.current_date_stamp_outline_color = "#111827"
 
+        self.photo_order_combo = QComboBox()
+        for order in PhotoOrder:
+            self.photo_order_combo.addItem(self._tr(order.value), order.value)
+        self.photo_order_combo.setCurrentIndex(
+            self.photo_order_combo.findData(photo_order.value)
+        )
         self.thumbnail_generation_combo = QComboBox()
         self.thumbnail_generation_combo.addItem(
             self._tr("thumbnail_generation_visible"),
@@ -1334,6 +1357,9 @@ class SettingsDialog(QDialog):
         layout.addWidget(buttons)
         self.initial_settings_snapshot = self._settings_snapshot()
 
+    def photo_order(self) -> PhotoOrder:
+        return PhotoOrder(self.photo_order_combo.currentData())
+
     def thumbnail_generation_mode(self) -> str:
         value = self.thumbnail_generation_combo.currentData()
         return str(value) if value else THUMBNAIL_GENERATION_VISIBLE
@@ -1439,6 +1465,7 @@ class SettingsDialog(QDialog):
         self,
     ) -> tuple[
         str,
+        PhotoOrder,
         tuple[str, ...],
         tuple[str, ...],
         str,
@@ -1451,6 +1478,7 @@ class SettingsDialog(QDialog):
     ]:
         return (
             self.thumbnail_generation_mode(),
+            self.photo_order(),
             tuple(self.related_tag_source_category_ids()),
             tuple(self.folder_list_tag_category_ids()),
             self.file_delete_mode(),
@@ -1479,6 +1507,7 @@ class SettingsDialog(QDialog):
     def _build_thumbnail_settings_group(self) -> QGroupBox:
         group = QGroupBox(self._tr("thumbnail_settings"))
         form = QFormLayout(group)
+        form.addRow(self._tr("photo_order"), self.photo_order_combo)
         form.addRow(
             self._tr("thumbnail_generation_mode"), self.thumbnail_generation_combo
         )
@@ -2484,6 +2513,7 @@ class MainWindow(QMainWindow):
         current_image = self._current_image()
         dialog = SettingsDialog(
             self.thumbnail_generation_mode,
+            self.settings.photo_order(),
             self.tag_store.categories,
             self.tag_store.tags,
             self._effective_related_tag_source_category_ids(),
@@ -2530,6 +2560,12 @@ class MainWindow(QMainWindow):
             )
         self.settings.set_copy_behavior(dialog.copy_behavior_settings())
         self.settings.set_tweet_text_settings(dialog.tweet_text_settings())
+        if dialog.photo_order() != self.settings.photo_order():
+            self.settings.set_photo_order(dialog.photo_order())
+            if self.current_folder is not None:
+                self.load_folder_images(self.current_folder, preserve_view_state=True)
+                if self.file_list.currentItem() is not None:
+                    self.file_list.scrollToItem(self.file_list.currentItem())
         self.related_tag_candidates_cache = None
         self._reload_add_related_tag_combo()
         self._refresh_folder_tag_icons()
@@ -2749,7 +2785,7 @@ class MainWindow(QMainWindow):
         try:
             images = [
                 ImageFile(path=path, root=root)
-                for path in self._image_paths_in_folder(folder)
+                for path in self._image_paths_in_folder(folder, self.settings.photo_order())
             ]
         except OSError as exc:
             self.status.setText(self._tr("cannot_open_folder", error=exc))
@@ -3193,38 +3229,47 @@ class MainWindow(QMainWindow):
         if self.ignore_folder_structure_filter_checkbox.isChecked():
             return self._tagged_image_paths_in_root(root)
         try:
-            return self._image_paths_in_folder(folder)
+            return self._image_paths_in_folder(folder, self.settings.photo_order())
         except OSError as exc:
             self.status.setText(self._tr("cannot_open_folder", error=exc))
             return None
 
     def _tagged_image_paths_in_root(self, root: Path) -> list[Path]:
-        image_paths: list[Path] = []
-        seen_paths: set[Path] = set()
+        order = self.settings.photo_order()
+        files: dict[Path, int | None] = {}
         for path in self.tag_store.tagged_image_paths():
-            if path in seen_paths:
+            if path in files or not path.is_relative_to(root):
+                continue
+            if path.suffix.lower() not in IMAGE_EXTENSIONS:
                 continue
             try:
-                path.relative_to(root)
-            except ValueError:
+                info = path.stat()
+            except OSError:
                 continue
-            if path.suffix.lower() in IMAGE_EXTENSIONS and path.is_file():
-                image_paths.append(path)
-                seen_paths.add(path)
-        image_paths.sort(key=lambda path: str(path.relative_to(root)).lower())
-        return image_paths
+            if S_ISREG(info.st_mode):
+                files[path] = creation_ns(path, info) if order.by_date else None
+        return ordered_paths(files, order)
 
-    def _image_paths_in_folder(self, folder: Path) -> list[Path]:
-        image_paths: list[Path] = []
+    def _image_paths_in_folder(
+        self, folder: Path, order: PhotoOrder | None = None
+    ) -> list[Path]:
+        # Folder tag summaries only need membership, so skip date reads and sorting.
+        files: dict[Path, int | None] = {}
         with os.scandir(folder) as entries:
             for entry in entries:
-                if not entry.is_file():
-                    continue
                 path = Path(entry.path)
-                if path.suffix.lower() in IMAGE_EXTENSIONS:
-                    image_paths.append(path)
-        image_paths.sort(key=lambda path: path.name.lower())
-        return image_paths
+                if path.suffix.lower() not in IMAGE_EXTENSIONS or not entry.is_file():
+                    continue
+                created = None
+                if order is not None and order.by_date:
+                    try:
+                        # Windows scandir already has the timestamps.
+                        info = entry.stat() if os.name == "nt" else None
+                        created = creation_ns(path, info)
+                    except OSError:
+                        pass
+                files[path] = created
+        return ordered_paths(files, order) if order is not None else list(files)
 
     def _refresh_folder_tree(self, select_path: Path | None = None) -> None:
         self.folder_tree.clear()
@@ -4583,6 +4628,7 @@ class MainWindow(QMainWindow):
 
         try:
             stat = path.stat()
+            created = creation_ns(path, stat)
             captured_rows = [
                 self._localized_info_row(row)
                 for row in metadata.rows
@@ -4592,6 +4638,13 @@ class MainWindow(QMainWindow):
                 [
                     (self._tr("file_size"), self._format_size(stat.st_size)),
                     *captured_rows,
+                    (
+                        self._tr("created_at"),
+                        datetime.fromtimestamp(created // 1_000_000_000).strftime(
+                            "%Y-%m-%d %H:%M:%S"
+                        )
+                        if created is not None else self._tr("date_unavailable"),
+                    ),
                     (
                         self._tr("updated_at"),
                         datetime.fromtimestamp(stat.st_mtime).strftime(
