@@ -941,3 +941,33 @@ else:
         cache_only: bool,
     ) -> QImage:
         return QImage()
+
+
+def load_thumbnail_for_display(
+    source_path: Path,
+    cache_dir: Path,
+    width: int,
+    height: int,
+    *,
+    decode: bool,
+) -> tuple[str | None, QImage | None]:
+    """Look up/create the disk thumbnail and optionally decode it in a worker."""
+    args = (str(source_path), str(cache_dir), width, height)
+    _source, cache_path = create_thumbnail_file_for_cache_dir(*args)
+    if cache_path is None or not decode:
+        return cache_path, None
+    image = QImage(cache_path)
+    if not image.isNull():
+        return cache_path, image
+
+    # Recover from an incomplete/stale file rather than pinning a placeholder.
+    try:
+        Path(cache_path).unlink(missing_ok=True)
+    except OSError:
+        return None, None
+    _source, cache_path = create_thumbnail_file_for_cache_dir(*args)
+    if cache_path is not None:
+        image = QImage(cache_path)
+        if not image.isNull():
+            return cache_path, image
+    return None, None

@@ -1,7 +1,6 @@
-from collections import deque
 from pathlib import Path
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 from src.main_window import MainWindow
 from src.models import ImageFile
@@ -29,21 +28,3 @@ class FolderLoadingTests(unittest.TestCase):
             [source, related],
         )
         store.connected_tag_ids_for.assert_called_once_with(source)
-
-    @patch("src.main_window.perf_counter", side_effect=[0, 1, 2])
-    def test_cached_queue_yields_then_resumes_in_order(self, clock):
-        view = Mock(spec=MainWindow)
-        paths = [Path("a.jpg"), Path("b.jpg")]
-        view.thumbnail_queue = deque(paths)
-        view.thumbnail_queued_paths = set(map(str, paths))
-        view.thumbnail_futures = {}
-        view.thumbnail_scan_timer = Mock()
-        view._known_thumbnail_path_for.return_value = "cached.jpg"
-        MainWindow._start_next_thumbnail_job(view)
-        self.assertEqual(list(view.thumbnail_queue), paths[1:])
-        self.assertEqual(view.thumbnail_queued_paths, {"b.jpg"})
-        view.thumbnail_scan_timer.start.assert_called_once()
-        MainWindow._start_next_thumbnail_job(view)
-        self.assertFalse(view.thumbnail_queue)
-        self.assertFalse(view.thumbnail_queued_paths)
-        view.thumbnail_scan_timer.start.assert_called_once()

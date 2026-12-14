@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 import math
 import os
 from stat import S_ISREG
 from pathlib import Path
-from time import perf_counter
 from typing import Callable
 
 from PySide6.QtCore import (
@@ -122,7 +121,7 @@ from src.settings import (
 from src.slideshow_window import SlideshowWindow
 from src.tag_dialogs import TagManagerDialog
 from src.tag_store import ImageStatus, Tag, TagCategory, TagStore
-from src.thumbnail_cache import ThumbnailCache, create_thumbnail_file_for_cache_dir
+from src.thumbnail_cache import ThumbnailCache, load_thumbnail_for_display
 
 
 def _thumbnail_worker_count() -> int:
@@ -134,7 +133,7 @@ def _thumbnail_worker_count() -> int:
             pass
 
     cpu_count = os.cpu_count() or 2
-    return max(2, min(8, cpu_count - 2))
+    return max(2, min(4, cpu_count - 2))
 
 
 def _thumbnail_prefetch_radius() -> int:
@@ -149,11 +148,11 @@ def _thumbnail_prefetch_radius() -> int:
 
 THUMBNAIL_WORKER_COUNT = _thumbnail_worker_count()
 THUMBNAIL_PREFETCH_RADIUS = _thumbnail_prefetch_radius()
-THUMBNAIL_POLL_INTERVAL_MS = 100
-THUMBNAIL_SCAN_BUDGET_SECONDS = 0.006
-THUMBNAIL_UI_UPDATE_INTERVAL_MS = 50
-THUMBNAIL_UI_UPDATES_PER_TICK = 12
-THUMBNAIL_VISIBLE_PRIORITY_DELAY_MS = 80
+THUMBNAIL_VIEWPORT_INTERVAL_MS = 32
+THUMBNAIL_SCROLL_IDLE_MS = 100
+THUMBNAIL_ICON_BATCH_MS = 8
+THUMBNAIL_QUEUE_SAVE_MS = 500
+THUMBNAIL_DECODED_CACHE_LIMIT = 256
 THUMBNAIL_ICON_CACHE_LIMIT = 512
 STATUS_BAR_VERTICAL_PADDING = 6
 TAG_BADGE_MARGIN = 5
@@ -2029,6 +2028,8 @@ def _chip_border_color(color: QColor, text_color: str) -> str:
 
 
 class MainWindow(QMainWindow):
+    thumbnail_worker_done = Signal()
+
     def __init__(self) -> None:
         super().__init__()
         self.resize(1280, 820)
@@ -2058,10 +2059,16 @@ class MainWindow(QMainWindow):
         self.current_folder: Path | None = None
         self.restore_selected_image_path = self.settings.selected_image_path()
         self.thumbnail_cache = ThumbnailCache(QSize(160, 120))
-        self.thumbnail_queue: deque[Path] = deque()
-        self.thumbnail_queued_paths: set[str] = set()
-        self.thumbnail_futures: dict[Future, str] = {}
-        self.thumbnail_paths_by_source: dict[str, str] = {}
+        # The background queue is FIFO; viewport priority is replaced on scroll.
+        self.thumbnail_queue: OrderedDict[Path, None] = OrderedDict()
+        self.thumbnail_priority_queue: OrderedDict[Path, None] = OrderedDict()
+        self.thumbnail_futures: dict[Future, tuple[Path, bool]] = {}
+        self.thumbnail_ignored_futures: set[Future] = set()
+        self.thumbnail_finished_paths: set[Path] = set()
+        self.thumbnail_failed_paths: set[Path] = set()
+        self.thumbnail_visible_paths: set[Path] = set()
+        self.thumbnail_decoded_images: OrderedDict[Path, tuple[str, QImage]] = OrderedDict()
+        self.thumbnail_closing = False
         self.thumbnail_applied_paths_by_source: dict[str, str | None] = {}
         self.thumbnail_icon_cache: OrderedDict[
             tuple[str, str, tuple[str, ...], bool, bool], QIcon
@@ -2070,20 +2077,20 @@ class MainWindow(QMainWindow):
         self.thumbnail_scroll_direction = 0
         self.thumbnail_last_scroll_value = 0
         self.related_tag_candidates_cache: list[Tag] | None = None
-        self.thumbnail_scan_timer = QTimer(self)
-        self.thumbnail_scan_timer.setSingleShot(True)
-        self.thumbnail_scan_timer.timeout.connect(self._start_next_thumbnail_job)
-        self.thumbnail_poll_timer = QTimer(self)
-        self.thumbnail_poll_timer.setInterval(THUMBNAIL_POLL_INTERVAL_MS)
-        self.thumbnail_poll_timer.timeout.connect(self._poll_thumbnail_futures)
-        self.pending_thumbnail_updates: dict[str, str] = {}
-        self.thumbnail_update_timer = QTimer(self)
-        self.thumbnail_update_timer.setInterval(THUMBNAIL_UI_UPDATE_INTERVAL_MS)
-        self.thumbnail_update_timer.timeout.connect(self._flush_thumbnail_updates)
-        self.thumbnail_visible_priority_timer = QTimer(self)
-        self.thumbnail_visible_priority_timer.setSingleShot(True)
-        self.thumbnail_visible_priority_timer.timeout.connect(
-            self._prioritize_visible_thumbnails
+        self.thumbnail_worker_done.connect(
+            self._collect_thumbnail_futures, Qt.ConnectionType.QueuedConnection
+        )
+        self.thumbnail_visible_priority_timer = self._thumbnail_timer(
+            THUMBNAIL_VIEWPORT_INTERVAL_MS, self._prioritize_visible_thumbnails
+        )
+        self.thumbnail_scroll_idle_timer = self._thumbnail_timer(
+            THUMBNAIL_SCROLL_IDLE_MS, self._prioritize_visible_thumbnails
+        )
+        self.thumbnail_apply_timer = self._thumbnail_timer(
+            THUMBNAIL_ICON_BATCH_MS, self._apply_visible_thumbnail_icons
+        )
+        self.thumbnail_queue_save_timer = self._thumbnail_timer(
+            THUMBNAIL_QUEUE_SAVE_MS, self._save_pending_thumbnails
         )
         self.preview_window: PreviewWindow | None = None
         self.slideshow_window: SlideshowWindow | None = None
@@ -3064,7 +3071,6 @@ class MainWindow(QMainWindow):
         previous_current_row: int,
     ) -> None:
         deleted_paths = {image.path for image in deleted_images}
-        deleted_path_texts = {str(path) for path in deleted_paths}
         self.images = [
             image for image in self.images if image.path not in deleted_paths
         ]
@@ -3074,15 +3080,10 @@ class MainWindow(QMainWindow):
 
         self.related_tag_candidates_cache = None
         self.thumbnail_icon_cache.clear()
-        self.thumbnail_queue = deque(
-            path for path in self.thumbnail_queue if str(path) not in deleted_path_texts
-        )
-        self.thumbnail_queued_paths.difference_update(deleted_path_texts)
-        for path_text in deleted_path_texts:
-            self.thumbnail_paths_by_source.pop(path_text, None)
-            self.thumbnail_applied_paths_by_source.pop(path_text, None)
-            self.pending_thumbnail_updates.pop(path_text, None)
-        self.settings.set_pending_thumbnail_paths(list(self.thumbnail_queue))
+        for path in deleted_paths:
+            self.thumbnail_queue.pop(path, None)
+            self._invalidate_thumbnail(path)
+        self._save_pending_thumbnails()
         self._apply_tag_filters(preserve_selection=False)
         self._restore_selection_after_delete(
             previous_current_path,
@@ -3137,6 +3138,17 @@ class MainWindow(QMainWindow):
             self.file_list.verticalScrollBar().value() if preserve_view_state else 0
         )
 
+        self.thumbnail_priority_queue.clear()
+        self.thumbnail_visible_paths.clear()
+        self.thumbnail_scroll_idle_timer.stop()
+        self.thumbnail_apply_timer.stop()
+        self.thumbnail_decoded_images.clear()
+        self.thumbnail_finished_paths.clear()
+        self.thumbnail_failed_paths.clear()
+        self.thumbnail_icon_cache.clear()
+        # Existing workers may finish a disk write but cannot publish old icons.
+        # Keep their slots accounted for until they actually finish.
+        self.thumbnail_ignored_futures.update(self.thumbnail_futures)
         self.images.clear()
         self.file_list.clear()
         self.file_list.reset_range_selection_anchor()
@@ -3192,10 +3204,9 @@ class MainWindow(QMainWindow):
             if not restored_selected_image:
                 self._scroll_file_list_to_top()
         if self._should_create_thumbnails_for_entire_folder():
-            self._start_thumbnail_loading(image_paths, prioritize=True)
-        # Start the first screen on the next event loop turn, without scroll debounce.
-        if self.file_list.count():
-            self.thumbnail_visible_priority_timer.start(0)
+            self.thumbnail_queue.update(dict.fromkeys(image_paths))
+        # Let Qt lay out the viewport before starting disk work.
+        self.thumbnail_visible_priority_timer.start(0)
 
     def _restore_file_list_view_state(
         self,
@@ -3544,6 +3555,7 @@ class MainWindow(QMainWindow):
         self.file_list.clear()
         self.file_list.reset_range_selection_anchor()
         self.file_items_by_path.clear()
+        self.thumbnail_applied_paths_by_source.clear()
         try:
             for image in self.images:
                 if self._image_matches_tag_filters(image):
@@ -3651,34 +3663,30 @@ class MainWindow(QMainWindow):
     def _refresh_image_item_icon(self, image: ImageFile) -> None:
         item = self.file_items_by_path.get(str(image.path))
         if item is not None:
-            self.thumbnail_icon_cache.clear()
             self.thumbnail_applied_paths_by_source.pop(str(image.path), None)
-            self._refresh_file_item_icon(item, image)
+            if not self._refresh_file_item_icon(item, image):
+                self._schedule_visible_thumbnail_priority()
 
-    def _refresh_file_item_icon(
-        self, item: QListWidgetItem, image: ImageFile, thumbnail_path: str | None = None
-    ) -> None:
-        if thumbnail_path is None:
-            thumbnail_path = self._known_thumbnail_path_for(image.path)
-        if thumbnail_path is None:
-            self._set_file_item_placeholder_icon(item, image)
-            return
-
+    def _refresh_file_item_icon(self, item: QListWidgetItem, image: ImageFile) -> bool:
+        decoded = self.thumbnail_decoded_images.get(image.path)
+        if decoded is None:
+            return False
+        thumbnail_path, pixels = decoded
+        self.thumbnail_decoded_images.move_to_end(image.path)
         source_key = str(image.path)
-        if self.thumbnail_applied_paths_by_source.get(source_key) == thumbnail_path:
-            return
-
-        item.setIcon(self._thumbnail_icon_for_image(image, thumbnail_path))
-        self.thumbnail_applied_paths_by_source[source_key] = thumbnail_path
+        if self.thumbnail_applied_paths_by_source.get(source_key) != thumbnail_path:
+            item.setIcon(self._thumbnail_icon_for_image(image, thumbnail_path, pixels))
+            self.thumbnail_applied_paths_by_source[source_key] = thumbnail_path
+        return True
 
     def _set_file_item_placeholder_icon(
         self, item: QListWidgetItem, image: ImageFile
     ) -> None:
         item.setIcon(self.placeholder_icon)
-        self.thumbnail_applied_paths_by_source[str(image.path)] = None
+        self.thumbnail_applied_paths_by_source.pop(str(image.path), None)
 
     def _thumbnail_icon_for_image(
-        self, image: ImageFile, thumbnail_path: str | None
+        self, image: ImageFile, thumbnail_path: str, pixels: QImage
     ) -> QIcon:
         tag_ids = tuple(self.tag_store.image_tag_ids(image.path))
         status = self.tag_store.image_status(image.path)
@@ -3694,16 +3702,11 @@ class MainWindow(QMainWindow):
             self.thumbnail_icon_cache.move_to_end(cache_key)
             return cached_icon
 
-        if thumbnail_path:
-            pixmap = QPixmap(thumbnail_path)
-            if pixmap.isNull():
-                pixmap = QPixmap(
-                    self.placeholder_icon.pixmap(self.file_list.iconSize())
-                )
-        else:
-            pixmap = QPixmap(self.placeholder_icon.pixmap(self.file_list.iconSize()))
-
-        tags = self._tags_for_image(image)
+        pixmap = QPixmap.fromImage(pixels)
+        tags = [
+            tag for tag_id in tag_ids
+            if (tag := self.tag_store.tag_by_id(tag_id)) is not None
+        ]
         if tags:
             pixmap = self._pixmap_with_tag_badges(pixmap, tags)
         if status.favorite or status.posted:
@@ -3798,57 +3801,16 @@ class MainWindow(QMainWindow):
         painter.end()
         return pixmap
 
-    def _known_thumbnail_path_for(self, source_path: Path) -> str | None:
-        source_key = str(source_path)
-        thumbnail_path = self.thumbnail_paths_by_source.get(source_key)
-        if thumbnail_path and Path(thumbnail_path).exists():
-            return thumbnail_path
-        if thumbnail_path:
-            self.thumbnail_paths_by_source.pop(source_key, None)
-
-        cache_path = self.thumbnail_cache.cached_path_for(source_path)
-        if cache_path is not None:
-            thumbnail_path = str(cache_path)
-            self.thumbnail_paths_by_source[source_key] = thumbnail_path
-            return thumbnail_path
-        return None
+    def _thumbnail_timer(self, interval_ms: int, callback: Callable) -> QTimer:
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.setInterval(interval_ms)
+        timer.timeout.connect(callback)
+        return timer
 
     def _scroll_file_list_to_top(self) -> None:
         self.file_list.scrollToTop()
         self.file_list.verticalScrollBar().setValue(0)
-
-    def _start_thumbnail_loading(
-        self, image_paths: list[Path], prioritize: bool = False
-    ) -> None:
-        if not image_paths:
-            return
-
-        priority_paths: list[Path] = []
-        active_paths = set(self.thumbnail_futures.values())
-        for path in image_paths:
-            key = str(path)
-            if key in self.thumbnail_paths_by_source:
-                continue
-            if key in active_paths:
-                continue
-            if key in self.thumbnail_queued_paths:
-                if prioritize:
-                    try:
-                        self.thumbnail_queue.remove(path)
-                    except ValueError:
-                        continue
-                    priority_paths.append(path)
-                continue
-            if prioritize:
-                priority_paths.append(path)
-            else:
-                self.thumbnail_queue.append(path)
-            self.thumbnail_queued_paths.add(key)
-
-        if priority_paths:
-            self.thumbnail_queue.extendleft(reversed(priority_paths))
-
-        self._start_next_thumbnail_job()
 
     def _schedule_visible_thumbnail_priority(self, *args: object) -> None:
         if args and isinstance(args[0], int):
@@ -3861,54 +3823,39 @@ class MainWindow(QMainWindow):
                 else self.thumbnail_scroll_direction
             )
             self.thumbnail_last_scroll_value = scroll_value
-        if self.file_list.count():
-            self.thumbnail_visible_priority_timer.start(THUMBNAIL_VISIBLE_PRIORITY_DELAY_MS)
+            self.thumbnail_scroll_idle_timer.start()
+        # A non-restarting timer samples even while scroll events keep arriving.
+        if self.file_list.count() and not self.thumbnail_visible_priority_timer.isActive():
+            self.thumbnail_visible_priority_timer.start()
 
     def _prioritize_visible_thumbnails(self) -> None:
-        self._refresh_visible_thumbnail_icons()
-        visible_paths = self._visible_image_paths()
-        priority_paths = self._thumbnail_priority_paths(visible_paths)
-        if self._should_create_thumbnails_for_visible_files_only():
-            self._start_thumbnail_loading(priority_paths, prioritize=True)
-        if not priority_paths or not self.thumbnail_queue:
+        if self.thumbnail_closing:
             return
-
-        queued_paths = set(self.thumbnail_queue)
-        queued_priority_paths = [path for path in priority_paths if path in queued_paths]
-        if not queued_priority_paths:
-            return
-
-        priority_set = set(queued_priority_paths)
-        self.thumbnail_queue = deque(
-            [
-                *queued_priority_paths,
-                *[path for path in self.thumbnail_queue if path not in priority_set],
-            ]
+        visible_items = self._visible_image_items()
+        visible_paths = [image.path for _item, image in visible_items]
+        self.thumbnail_visible_paths = set(visible_paths)
+        self._apply_thumbnail_icons(visible_items)
+        priority = dict.fromkeys(visible_paths)
+        if not self.thumbnail_scroll_idle_timer.isActive():
+            priority.update(dict.fromkeys([
+                *self._viewport_thumbnail_prefetch_paths(visible_items),
+                *self._nearby_thumbnail_prefetch_paths(),
+            ]))
+        self.thumbnail_priority_queue = OrderedDict(
+            (path, None) for path in priority
+            if path not in self.thumbnail_failed_paths
+            and path not in self.thumbnail_decoded_images
+            and str(path) not in self.thumbnail_applied_paths_by_source
         )
         self._start_next_thumbnail_job()
 
-    def _thumbnail_priority_paths(self, visible_paths: list[Path]) -> list[Path]:
-        priority_paths: list[Path] = []
-        seen_paths: set[Path] = set()
-        for path in [
-            *visible_paths,
-            *self._viewport_thumbnail_prefetch_paths(),
-            *self._nearby_thumbnail_prefetch_paths(),
-        ]:
-            if path in seen_paths:
-                continue
-            seen_paths.add(path)
-            priority_paths.append(path)
-        return priority_paths
-
-    def _viewport_thumbnail_prefetch_paths(self) -> list[Path]:
+    def _viewport_thumbnail_prefetch_paths(
+        self, visible_items: list[tuple[QListWidgetItem, ImageFile]]
+    ) -> list[Path]:
         if THUMBNAIL_PREFETCH_RADIUS <= 0:
             return []
 
-        visible_rows = sorted(
-            self.file_list.row(item)
-            for item, _image in self._visible_image_items()
-        )
+        visible_rows = sorted(self.file_list.row(item) for item, _image in visible_items)
         if not visible_rows:
             return []
 
@@ -3959,21 +3906,17 @@ class MainWindow(QMainWindow):
         return None
 
     def _refresh_visible_thumbnail_icons(self, *_args: object) -> None:
-        visible_items = self._visible_image_items()
-        if not visible_items:
-            return
+        self._schedule_visible_thumbnail_priority()
 
-        self.file_list.setUpdatesEnabled(False)
-        try:
-            for item, image in visible_items:
-                thumbnail_path = self._known_thumbnail_path_for(image.path)
-                if thumbnail_path is not None:
-                    self._refresh_file_item_icon(item, image, thumbnail_path)
-        finally:
-            self.file_list.setUpdatesEnabled(True)
+    def _apply_visible_thumbnail_icons(self) -> None:
+        self._apply_thumbnail_icons(self._visible_image_items())
 
-    def _visible_image_paths(self) -> list[Path]:
-        return [image.path for _item, image in self._visible_image_items()]
+    def _apply_thumbnail_icons(
+        self, visible_items: list[tuple[QListWidgetItem, ImageFile]]
+    ) -> None:
+        for item, image in visible_items:
+            if str(image.path) not in self.thumbnail_applied_paths_by_source:
+                self._refresh_file_item_icon(item, image)
 
     def _visible_image_items(self) -> list[tuple[QListWidgetItem, ImageFile]]:
         viewport_rect = self.file_list.viewport().rect()
@@ -4001,107 +3944,115 @@ class MainWindow(QMainWindow):
         return visible_items
 
     def _start_next_thumbnail_job(self) -> None:
-        self.thumbnail_scan_timer.stop()
-        deadline = perf_counter() + THUMBNAIL_SCAN_BUDGET_SECONDS
-        while (
-            self.thumbnail_queue
-            and len(self.thumbnail_futures) < THUMBNAIL_WORKER_COUNT
-        ):
-            image_path = self.thumbnail_queue.popleft()
-            source_key = str(image_path)
-            if self._known_thumbnail_path_for(image_path):
-                self.thumbnail_queued_paths.discard(source_key)
-                # Cache hits never fill worker slots. Yield even on a fully cached folder.
-                if self.thumbnail_queue and perf_counter() >= deadline:
-                    self.thumbnail_scan_timer.start(1)
-                    break
-                continue
+        if self.thumbnail_closing:
+            return
+        active = {path for path, _decode in self.thumbnail_futures.values()}
+        scrolling = self.thumbnail_scroll_idle_timer.isActive()
+        capacity = 1 if scrolling else THUMBNAIL_WORKER_COUNT
+        while len(self.thumbnail_futures) < capacity:
+            path = next(
+                (candidate for candidate in self.thumbnail_priority_queue
+                 if candidate not in active
+                 and (not scrolling or candidate in self.thumbnail_visible_paths)),
+                None,
+            )
+            decode = path is not None
+            if path is not None:
+                self.thumbnail_priority_queue.pop(path)
+                self.thumbnail_queue.pop(path, None)
+            elif self.thumbnail_queue and not scrolling:
+                path, _value = self.thumbnail_queue.popitem(last=False)
+                if path in active or path in self.thumbnail_finished_paths:
+                    continue
+            else:
+                break
             future = self.thumbnail_executor.submit(
-                create_thumbnail_file_for_cache_dir,
-                str(image_path),
-                str(self.thumbnail_cache.cache_dir),
+                load_thumbnail_for_display, path, self.thumbnail_cache.cache_dir,
                 self.thumbnail_cache.thumbnail_size.width(),
                 self.thumbnail_cache.thumbnail_size.height(),
+                decode=decode,
             )
-            self.thumbnail_futures[future] = str(image_path)
-
-        if self.thumbnail_futures and not self.thumbnail_poll_timer.isActive():
-            self.thumbnail_poll_timer.start()
-
+            self.thumbnail_futures[future] = (path, decode)
+            future.add_done_callback(self._notify_thumbnail_done)
+            active.add(path)
+        if (
+            self._should_create_thumbnails_for_entire_folder()
+            and not self.thumbnail_queue_save_timer.isActive()
+        ):
+            self.thumbnail_queue_save_timer.start()
         self._update_thumbnail_status()
 
+    def _notify_thumbnail_done(self, _future: Future) -> None:
+        # Workers only handle QImage; the queued slot owns all GUI objects.
+        if not self.thumbnail_closing:
+            try:
+                self.thumbnail_worker_done.emit()
+            except RuntimeError:
+                pass  # The window has already been destroyed.
+
+    def _collect_thumbnail_futures(self) -> None:
+        if self.thumbnail_closing:
+            return
+        done = [future for future in self.thumbnail_futures if future.done()]
+        if not done:
+            return
+        visible_ready = False
+        for future in done:
+            path, decode = self.thumbnail_futures.pop(future)
+            if future in self.thumbnail_ignored_futures:
+                self.thumbnail_ignored_futures.remove(future)
+                continue
+            try:
+                cache_path, pixels = future.result()
+            except Exception:
+                cache_path, pixels = None, None
+            if not cache_path:
+                self.thumbnail_failed_paths.add(path)
+                self.thumbnail_priority_queue.pop(path, None)
+                continue
+            self.thumbnail_finished_paths.add(path)
+            if decode and pixels is not None:
+                self.thumbnail_decoded_images[path] = (cache_path, pixels)
+                self.thumbnail_decoded_images.move_to_end(path)
+                if len(self.thumbnail_decoded_images) > THUMBNAIL_DECODED_CACHE_LIMIT:
+                    self.thumbnail_decoded_images.popitem(last=False)
+                self.thumbnail_priority_queue.pop(path, None)
+                visible_ready |= path in self.thumbnail_visible_paths
+        if visible_ready and not self.thumbnail_apply_timer.isActive():
+            self.thumbnail_apply_timer.start()
+        self._start_next_thumbnail_job()
+
+    def _invalidate_thumbnail(self, path: Path) -> None:
+        self.thumbnail_decoded_images.pop(path, None)
+        self.thumbnail_finished_paths.discard(path)
+        self.thumbnail_failed_paths.discard(path)
+        self.thumbnail_priority_queue.pop(path, None)
+        self.thumbnail_applied_paths_by_source.pop(str(path), None)
+        for future, (source, _decode) in self.thumbnail_futures.items():
+            if path == source:
+                self.thumbnail_ignored_futures.add(future)
+                future.cancel()
+
     def _cancel_thumbnail_worker(self, clear_saved_queue: bool = True) -> None:
+        self.thumbnail_ignored_futures.update(self.thumbnail_futures)
         for future in self.thumbnail_futures:
             future.cancel()
-        self.thumbnail_futures.clear()
         self.thumbnail_queue.clear()
-        self.thumbnail_queued_paths.clear()
-        self.pending_thumbnail_updates.clear()
-        self.thumbnail_poll_timer.stop()
-        self.thumbnail_scan_timer.stop()
-        self.thumbnail_update_timer.stop()
+        self.thumbnail_priority_queue.clear()
+        self.thumbnail_queue_save_timer.stop()
         self.thumbnail_visible_priority_timer.stop()
+        self.thumbnail_scroll_idle_timer.stop()
+        self.thumbnail_apply_timer.stop()
         if clear_saved_queue:
             self._save_pending_thumbnails()
-
-    def _poll_thumbnail_futures(self) -> None:
-        if not self.thumbnail_futures:
-            self.thumbnail_poll_timer.stop()
-            self._save_pending_thumbnails()
-            return
-
-        done_futures = [future for future in self.thumbnail_futures if future.done()]
-        had_finished_work = bool(done_futures)
-        for future in done_futures:
-            source_path = self.thumbnail_futures.pop(future)
-            self.thumbnail_queued_paths.discard(source_path)
-            try:
-                completed_source, thumbnail_path = future.result()
-            except Exception:
-                continue
-            if thumbnail_path:
-                self.thumbnail_paths_by_source[completed_source] = thumbnail_path
-                self._queue_thumbnail_update(completed_source, thumbnail_path)
-
-        self._start_next_thumbnail_job()
-        if had_finished_work:
-            self._save_pending_thumbnails()
-
-    def _queue_thumbnail_update(self, source_path: str, thumbnail_path: str) -> None:
-        self.pending_thumbnail_updates[source_path] = thumbnail_path
-        if not self.thumbnail_update_timer.isActive():
-            self.thumbnail_update_timer.start()
-
-    def _flush_thumbnail_updates(self) -> None:
-        if not self.pending_thumbnail_updates:
-            self.thumbnail_update_timer.stop()
-            return
-
-        visible_source_paths = {
-            str(image.path): (item, image)
-            for item, image in self._visible_image_items()
-        }
-        updated = 0
-        self.file_list.setUpdatesEnabled(False)
-        try:
-            for source_path in list(self.pending_thumbnail_updates):
-                thumbnail_path = self.pending_thumbnail_updates.pop(source_path)
-                visible_item = visible_source_paths.get(source_path)
-                if visible_item is None:
-                    continue
-                item, image = visible_item
-                self._refresh_file_item_icon(item, image, thumbnail_path)
-                updated += 1
-                if updated >= THUMBNAIL_UI_UPDATES_PER_TICK:
-                    break
-        finally:
-            self.file_list.setUpdatesEnabled(True)
 
     def _update_thumbnail_status(self) -> None:
         if self.current_folder is None:
             return
 
-        remaining = len(self.thumbnail_queue) + len(self.thumbnail_futures)
+        remaining = len(self.thumbnail_queue) + sum(
+            path not in self.thumbnail_queue for path in self.thumbnail_priority_queue
+        ) + len(self.thumbnail_futures)
         is_filtered = bool(
             self.include_filter_statuses
             or self.exclude_filter_statuses
@@ -4139,15 +4090,11 @@ class MainWindow(QMainWindow):
             self.settings.set_pending_thumbnail_paths([])
             return
 
-        pending_paths = [
-            path
-            for path in self.settings.pending_thumbnail_paths()
-            if path.exists() and self.thumbnail_cache.cached_path_for(path) is None
-        ]
-        if pending_paths:
-            self._start_thumbnail_loading(pending_paths)
-        else:
-            self.settings.set_pending_thumbnail_paths([])
+        self.thumbnail_queue.update(
+            dict.fromkeys(self.settings.pending_thumbnail_paths())
+        )
+        if self.thumbnail_queue:
+            self.thumbnail_visible_priority_timer.start(0)
 
     def _save_pending_thumbnails(self) -> None:
         if self._should_create_thumbnails_for_visible_files_only():
@@ -4155,7 +4102,10 @@ class MainWindow(QMainWindow):
             return
 
         pending_paths = list(self.thumbnail_queue)
-        pending_paths.extend(Path(path) for path in self.thumbnail_futures.values())
+        pending_paths.extend(
+            path for future, (path, _decode) in self.thumbnail_futures.items()
+            if future not in self.thumbnail_ignored_futures
+        )
         self.settings.set_pending_thumbnail_paths(pending_paths)
 
     def _should_create_thumbnails_for_visible_files_only(self) -> bool:
@@ -4171,14 +4121,13 @@ class MainWindow(QMainWindow):
             self._update_thumbnail_status()
             return
 
+        self.thumbnail_failed_paths.clear()
         if self._should_create_thumbnails_for_entire_folder():
-            self._start_thumbnail_loading(
-                [image.path for image in self.images],
-                prioritize=True,
+            self.thumbnail_queue.update(
+                (image.path, None) for image in self.images
+                if image.path not in self.thumbnail_finished_paths
             )
-        else:
-            self._refresh_visible_thumbnail_icons()
-            self._schedule_visible_thumbnail_priority()
+        self.thumbnail_visible_priority_timer.start(0)
         self._update_thumbnail_status()
 
     def _make_placeholder_thumbnail(self) -> QPixmap:
@@ -4569,18 +4518,14 @@ class MainWindow(QMainWindow):
         self.status.setText(self._tr("raw_development_settings_saved"))
 
     def _on_raw_developed(self, path: Path) -> None:
-        source_key = str(path)
         self.thumbnail_icon_cache.clear()
-        self.thumbnail_paths_by_source.pop(source_key, None)
-        self.thumbnail_applied_paths_by_source.pop(source_key, None)
-        self.pending_thumbnail_updates.pop(source_key, None)
+        self._invalidate_thumbnail(path)
         image = next((image for image in self.images if image.path == path), None)
         if image is not None:
             self.preview.set_image(image.path)
             if self.preview_window is not None:
                 self.preview_window.set_image(image.path)
             self._refresh_image_item_icon(image)
-            self._start_thumbnail_loading([image.path], prioritize=True)
 
     def _move_current_file(self, offset: int) -> None:
         if self.file_list.count() == 0 or offset == 0:
@@ -5720,6 +5665,8 @@ class MainWindow(QMainWindow):
 
     def _related_tag_candidates_for_images(self, images: list[ImageFile]) -> list[Tag]:
         source_category_ids = self._effective_related_tag_source_category_ids()
+        if not source_category_ids or not self.tag_store.tags:
+            return []
         assigned_tag_ids: set[str] = set()
         candidate_ids: set[str] = set()
         for image in images:
@@ -5908,8 +5855,10 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         self._schedule_current_file_list_visibility_check()
+        self._schedule_visible_thumbnail_priority()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self.thumbnail_closing = True
         self._save_window_layout()
         self._save_pending_thumbnails()
         self._cancel_thumbnail_worker(clear_saved_queue=False)
