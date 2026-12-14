@@ -13,6 +13,7 @@ from PySide6.QtCore import (
     QItemSelectionModel,
     QPoint,
     QRect,
+    QSignalBlocker,
     QSize,
     Qt,
     QTimer,
@@ -3203,11 +3204,7 @@ class MainWindow(QMainWindow):
                 path.relative_to(root)
             except ValueError:
                 continue
-            if (
-                path.exists()
-                and path.is_file()
-                and path.suffix.lower() in IMAGE_EXTENSIONS
-            ):
+            if path.suffix.lower() in IMAGE_EXTENSIONS and path.is_file():
                 image_paths.append(path)
                 seen_paths.add(path)
         image_paths.sort(key=lambda path: str(path.relative_to(root)).lower())
@@ -3539,17 +3536,16 @@ class MainWindow(QMainWindow):
         ):
             return False
 
-        status = self.tag_store.image_status(image.path)
-        image_statuses = self._status_filter_values_for(status)
-        if self.include_filter_statuses and not self.include_filter_statuses.issubset(
-            image_statuses
-        ):
-            return False
-        if self.exclude_filter_statuses and self.exclude_filter_statuses.intersection(
-            image_statuses
-        ):
-            return False
+        if self.include_filter_statuses or self.exclude_filter_statuses:
+            status = self.tag_store.image_status(image.path)
+            image_statuses = self._status_filter_values_for(status)
+            if not self.include_filter_statuses.issubset(image_statuses):
+                return False
+            if not self.exclude_filter_statuses.isdisjoint(image_statuses):
+                return False
 
+        if not self.include_filter_tag_ids and not self.exclude_filter_tag_ids:
+            return True
         tag_ids = set(self.tag_store.image_tag_ids(image.path))
         if self.include_filter_tag_ids and not set(
             self.include_filter_tag_ids
@@ -4674,9 +4670,12 @@ class MainWindow(QMainWindow):
         has_exclude_filters = bool(self.exclude_filter_tag_ids)
         self.clear_include_filter_button.setEnabled(has_include_filters)
         self.clear_exclude_filter_button.setEnabled(has_exclude_filters)
-        self.clear_all_filter_button.setEnabled(
-            has_include_filters
-            or has_exclude_filters
+        self.clear_all_filter_button.setEnabled(self._has_active_filters())
+
+    def _has_active_filters(self) -> bool:
+        return (
+            bool(self.include_filter_tag_ids)
+            or bool(self.exclude_filter_tag_ids)
             or bool(self.include_filter_statuses)
             or bool(self.exclude_filter_statuses)
             or self.raw_developed_filter_checkbox.isChecked()
@@ -4817,36 +4816,30 @@ class MainWindow(QMainWindow):
         self._apply_tag_filters()
 
     def _clear_all_filter_tags(self) -> None:
-        if (
-            not self.include_filter_statuses
-            and not self.exclude_filter_statuses
-            and not self.include_filter_tag_ids
-            and not self.exclude_filter_tag_ids
-            and not self.raw_developed_filter_checkbox.isChecked()
-            and not self.ignore_folder_structure_filter_checkbox.isChecked()
-        ):
+        if not self._has_active_filters():
             return
+        scope_changed = self.ignore_folder_structure_filter_checkbox.isChecked()
         self.include_filter_statuses.clear()
         self.exclude_filter_statuses.clear()
         self.include_filter_tag_ids.clear()
         self.exclude_filter_tag_ids.clear()
-        self.raw_developed_filter_checkbox.blockSignals(True)
-        try:
-            self.raw_developed_filter_checkbox.setChecked(False)
-        finally:
-            self.raw_developed_filter_checkbox.blockSignals(False)
-        self.ignore_folder_structure_filter_checkbox.blockSignals(True)
-        try:
-            self.ignore_folder_structure_filter_checkbox.setChecked(False)
-        finally:
-            self.ignore_folder_structure_filter_checkbox.blockSignals(False)
+        for checkbox in (
+            self.raw_developed_filter_checkbox,
+            self.ignore_folder_structure_filter_checkbox,
+        ):
+            with QSignalBlocker(checkbox):
+                checkbox.setChecked(False)
         self._refresh_status_filter_controls()
-        self._reload_filter_tag_combos()
         self._refresh_filter_chips()
-        self.load_folder_images(self.current_folder)
+        if scope_changed:
+            self.load_folder_images(self.current_folder, preserve_view_state=True)
+        else:
+            self._reload_filter_tag_combos()
+            self._apply_tag_filters()
 
     def _toggle_ignore_folder_structure_filter(self, _checked: bool) -> None:
-        self.load_folder_images(self.current_folder)
+        self._refresh_filter_chips()
+        self.load_folder_images(self.current_folder, preserve_view_state=True)
 
     def _toggle_raw_developed_filter(self, _checked: bool) -> None:
         self._refresh_filter_chips()
