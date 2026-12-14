@@ -10,6 +10,7 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QImage,
+    QImageIOHandler,
     QImageReader,
     QPainter,
     QPen,
@@ -31,6 +32,7 @@ from src.photo_editorial_model import (
     NEWSPAPER_MOSAIC_TEMPLATE_ID,
     PHOTO_ESSAY_ASYMMETRIC_TEMPLATE_ID,
     PHOTO_ESSAY_TEMPLATE_ID,
+    PROFILE_ATLAS_TEMPLATE_ID,
     PROFILE_BANNER_TEMPLATE_ID,
     PROFILE_FEATURE_TEMPLATE_ID,
 )
@@ -47,6 +49,19 @@ PAGE_SIZE = QSize(PAGE_WIDTH, PAGE_HEIGHT)
 OUTPUT_DOTS_PER_METER = round(300 / 0.0254)
 PREVIEW_WIDTH = 820
 PREVIEW_HEIGHT = round(PREVIEW_WIDTH * PAGE_HEIGHT / PAGE_WIDTH)
+
+
+def profile_atlas_hero_rect(path: Path) -> QRectF:
+    """Shared photo frame for rendering and the crop editor, after EXIF rotation."""
+    reader = QImageReader(str(path))
+    size = reader.size()
+    rotated = reader.transformation().value & (
+        QImageIOHandler.Transformation.TransformationRotate90.value
+    )
+    width, height = (size.height(), size.width()) if rotated else (size.width(), size.height())
+    if height > 0 and width / height >= 1.18:
+        return QRectF(140.0, 568.0, 2200.0, 1120.0)
+    return QRectF(140.0, 568.0, 1210.0, 1490.0)
 
 
 @dataclass(frozen=True)
@@ -146,6 +161,7 @@ class PhotoEditorialRenderer:
                 PHOTO_ESSAY_ASYMMETRIC_TEMPLATE_ID: self._draw_photo_essay_asymmetric,
                 PROFILE_FEATURE_TEMPLATE_ID: self._draw_profile,
                 PROFILE_BANNER_TEMPLATE_ID: self._draw_profile_banner,
+                PROFILE_ATLAS_TEMPLATE_ID: self._draw_profile_atlas,
             }[render_document.template_id]
             missing_paths, text_overflow = draw_template(painter, render_document)
         finally:
@@ -613,6 +629,131 @@ class PhotoEditorialRenderer:
         overflow |= grid_overflow
         self._draw_footer(painter, self._layout_text(document, "footer"), "#71847f")
         return missing_paths, overflow
+
+    def _draw_profile_atlas(
+        self, painter: QPainter, document: EditorialDocument
+    ) -> tuple[list[Path], bool]:
+        paper, ink, accent = "#f6f1e6", "#1e3029", "#a04b2e"
+        painter.fillRect(QRectF(0.0, 0.0, PAGE_WIDTH, PAGE_HEIGHT), QColor(paper))
+        painter.fillRect(QRectF(140.0, 86.0, 54.0, 8.0), QColor(accent))
+        painter.fillRect(QRectF(210.0, 89.0, 2130.0, 2.0), QColor("#aaa897"))
+        overflow = self._draw_text(
+            painter,
+            self._header_text(self._layout_text(document, "header"), document),
+            QRectF(140.0, 105.0, 2200.0, 67.0),
+            point_size=24,
+            weight=QFont.Weight.DemiBold,
+            color=accent,
+            letter_spacing=2.0,
+            line_height=1.08,
+            font_role="accent",
+            field_key="header_text",
+        )
+        overflow |= self._draw_fitted_text(
+            painter, document.title, QRectF(140.0, 187.0, 2200.0, 240.0),
+            max_size=126.0, min_size=48.0, weight=QFont.Weight.Bold, color=ink,
+            line_height=1.04, families=TOKENS.serif_families, vertical_center=True,
+        )
+        overflow |= self._draw_text(
+            painter, document.subtitle, QRectF(148.0, 436.0, 2190.0, 95.0),
+            point_size=39, weight=QFont.Weight.DemiBold, color="#4d5a4d",
+            line_height=1.10,
+        )
+        fields = [
+            field for field in document.profile_fields
+            if field.label.strip() or field.value.strip()
+        ]
+        hero = document.photos[0]
+        hero_rect = profile_atlas_hero_rect(hero.source_path)
+        wide = hero_rect.width() > 2000.0
+        if not wide and not (fields or document.lead or document.pull_quote):
+            hero_rect.moveLeft((PAGE_WIDTH - hero_rect.width()) / 2)
+        missing = [] if self._draw_photo(painter, hero, hero_rect) else [hero.source_path]
+        overflow |= self._draw_text(
+            painter, hero.caption,
+            QRectF(hero_rect.x(), hero_rect.bottom() + 16.0, hero_rect.width(), 105.0),
+            point_size=25, color="#4d5a4d", line_height=1.18,
+        )
+
+        fact_x, fact_w = (1280.0, 1060.0) if wide else (1440.0, 900.0)
+        detail_y = 1840.0 if wide else 595.0
+        if document.lead:
+            intro_x, intro_w = (140.0, 1050.0) if wide else (fact_x, fact_w)
+            overflow |= self._draw_text(
+                painter, document.lead, QRectF(intro_x, detail_y, intro_w, 280.0),
+                point_size=34, weight=QFont.Weight.DemiBold, color=ink, line_height=1.20,
+            )
+            if not wide:
+                detail_y += 305.0
+        if fields:
+            overflow |= self._draw_atlas_fields(
+                painter, document, QRectF(fact_x, detail_y, fact_w, 720.0)
+            )
+            detail_y += math.ceil(min(len(fields), 8) / 2) * 180.0 + 40.0
+        if document.pull_quote:
+            quote_x, quote_w = ((140.0, 1050.0) if wide else (fact_x, fact_w))
+            quote_y = (2150.0 if document.lead else 1840.0) if wide else detail_y
+            overflow |= self._draw_quote(
+                painter, document.pull_quote, QRectF(quote_x, quote_y, quote_w, 180.0), accent
+            )
+
+        support_y = 2640.0 if wide and fields else 2420.0 if wide else 2260.0
+        if wide and not fields and not document.lead and not document.pull_quote:
+            support_y = 1840.0
+        has_sections = any(item.heading.strip() or item.body.strip() for item in document.effective_sections())
+        has_support = len(document.photos) > 1
+        if has_sections or has_support:
+            painter.fillRect(QRectF(140.0, support_y - 24.0, 2200.0, 2.0), QColor("#aaa897"))
+        section_width = 1050.0 if has_support else 2200.0
+        if has_sections:
+            overflow |= self._draw_sections(
+                painter, document,
+                QRectF(140.0, support_y, section_width, 3280.0 - support_y),
+                heading_size=30.0, body_size=27.0, color=ink,
+                columns=1 if has_support else 2,
+            )
+        if has_support:
+            grid_x, grid_w = (1280.0, 1060.0) if has_sections else (140.0, 2200.0)
+            grid_missing, grid_overflow = self._draw_photo_grid(
+                painter, document.photos[1:],
+                QRectF(grid_x, support_y, grid_w, 3280.0 - support_y),
+                columns=2 if has_sections else 4, gap=22.0,
+                caption_height=75.0, caption_size=20.0,
+            )
+            missing.extend(grid_missing)
+            overflow |= grid_overflow
+        self._draw_footer(painter, self._layout_text(document, "footer"), "#626454")
+        return missing, overflow
+
+    def _draw_atlas_fields(
+        self, painter: QPainter, document: EditorialDocument, rect: QRectF
+    ) -> bool:
+        fields = [
+            field for field in document.profile_fields
+            if field.label.strip() or field.value.strip()
+        ]
+        overflow = len(fields) > 8
+        for field in fields[8:]:
+            self._overflow_fields.update((f"profile_label:{field.id}", f"profile_value:{field.id}"))
+        columns = 2 if len(fields) > 1 else 1
+        width = (rect.width() - 40.0 * (columns - 1)) / columns
+        for index, field in enumerate(fields[:8]):
+            row, column = divmod(index, columns)
+            x = rect.x() + column * (width + 40.0)
+            y = rect.y() + row * 180.0
+            painter.fillRect(QRectF(x, y, width, 2.0), QColor("#b8a58f"))
+            overflow |= self._draw_fitted_text(
+                painter, field.label, QRectF(x, y + 12.0, width, 53.0),
+                max_size=22.0, min_size=16.0, weight=QFont.Weight.DemiBold,
+                color="#a04b2e", font_role="accent", line_height=1.0,
+            )
+            overflow |= self._draw_fitted_text(
+                painter, field.value, QRectF(x, y + (70.0 if field.label else 18.0), width,
+                                             98.0 if field.label else 145.0),
+                max_size=34.0, min_size=20.0, weight=QFont.Weight.DemiBold,
+                color="#1e3029", font_role="body", line_height=1.09,
+            )
+        return overflow
 
     def _draw_magazine_overlay(
         self, painter: QPainter, document: EditorialDocument

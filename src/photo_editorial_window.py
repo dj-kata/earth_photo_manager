@@ -44,6 +44,7 @@ from src.photo_editorial_model import (
     NEWSPAPER_MOSAIC_TEMPLATE_ID,
     PHOTO_ESSAY_ASYMMETRIC_TEMPLATE_ID,
     PHOTO_ESSAY_TEMPLATE_ID,
+    PROFILE_ATLAS_TEMPLATE_ID,
     PROFILE_BANNER_TEMPLATE_ID,
     PROFILE_FEATURE_TEMPLATE_ID,
 )
@@ -64,6 +65,7 @@ from src.photo_editorial_renderer import (
     PREVIEW_HEIGHT,
     PREVIEW_WIDTH,
     PhotoEditorialRenderer,
+    profile_atlas_hero_rect,
 )
 
 
@@ -116,6 +118,7 @@ class PhotoEditorialWindow(QMainWindow):
         self._updating_profile = False
         self._updating_photo_list = False
         self._overflow_fields: set[str] = set()
+        self._last_layout_by_format: dict[str, str] = {}
         self.document = EditorialDocument(
             photos=[
                 EditorialPhoto(
@@ -670,6 +673,9 @@ class PhotoEditorialWindow(QMainWindow):
     def _crop_target_aspect(self, photo: EditorialPhoto) -> float:
         if photo.role != "hero":
             return 4.0 / 3.0
+        if self.document.template_id == PROFILE_ATLAS_TEMPLATE_ID:
+            rect = profile_atlas_hero_rect(photo.source_path)
+            return rect.width() / rect.height()
         if self.document.template_id == PROFILE_FEATURE_TEMPLATE_ID:
             section_count = sum(
                 bool(section.heading.strip() or section.body.strip())
@@ -713,7 +719,9 @@ class PhotoEditorialWindow(QMainWindow):
         self.document.save_layout_photo_selection()
         self._save_layout_text_controls()
         format_id = format_for_template(default_template_id)
-        template_id = self._select_layout(format_id)
+        old_template = self.document.template_id
+        self._last_layout_by_format[format_for_template(old_template)] = old_template
+        template_id = self._last_layout_by_format.get(format_id) or self._select_layout(format_id)
         self._populate_layout_combo(format_id, template_id)
         self.document.template_id = template_id
         self._restore_layout_photo_selection()
@@ -1081,6 +1089,7 @@ class PhotoEditorialWindow(QMainWindow):
         self.status_label.setText(self._tr("project_imported", path=path_text))
 
     def _apply_document(self, document: EditorialDocument) -> None:
+        self._last_layout_by_format.clear()
         self.document = document
         self.title_edit.setText(document.title)
         self.subtitle_edit.setText(document.subtitle)

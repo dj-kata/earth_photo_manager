@@ -10,6 +10,7 @@ from src.photo_editorial_model import (
     NEWSPAPER_MOSAIC_TEMPLATE_ID,
     PHOTO_ESSAY_ASYMMETRIC_TEMPLATE_ID,
     PHOTO_ESSAY_TEMPLATE_ID,
+    PROFILE_ATLAS_TEMPLATE_ID,
     PROFILE_BANNER_TEMPLATE_ID,
     PROFILE_FEATURE_TEMPLATE_ID,
 )
@@ -122,6 +123,14 @@ LAYOUT_SPECS = (
         "long",
         7,
     ),
+    LayoutSpec(
+        PROFILE_ATLAS_TEMPLATE_ID,
+        FORMAT_PROFILE,
+        "layout_profile_atlas",
+        "short",
+        5,
+        "landscape",
+    ),
 )
 
 _SPEC_BY_ID = {spec.template_id: spec for spec in LAYOUT_SPECS}
@@ -162,6 +171,10 @@ DEFAULT_LAYOUT_TEXTS = {
     PROFILE_BANNER_TEMPLATE_ID: {
         "header": "EARTH PHOTO / PROFILE STORY",
         "footer": "PROFILE STORY / EARTH PHOTO",
+    },
+    PROFILE_ATLAS_TEMPLATE_ID: {
+        "header": "FIELD PORTRAIT",
+        "footer": "FIELD PORTRAIT / EARTH PHOTO",
     },
 }
 
