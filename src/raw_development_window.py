@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtCore import QIODevice, QPoint, QRect, QSaveFile, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QImage, QImageWriter, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QSplitter,
@@ -43,7 +45,14 @@ except ImportError:  # pragma: no cover - user-facing startup path
 
 
 MAX_PREVIEW_SIDE = 1800
+OUTPUT_BLOCK_PIXELS = 512 * 1024
 JPEG_OUTPUT_QUALITY = 95
+EXPORT_FILTERS = {
+    "JPEG (*.jpg *.jpeg)": ".jpg",
+    "PNG 16-bit (*.png)": ".png",
+    "TIFF 16-bit (*.tif *.tiff)": ".tif",
+}
+HIGH_DEPTH_SUFFIXES = {".png", ".tif", ".tiff"}
 RAW_OUTPUT_DPI = 350
 RAW_OUTPUT_DOTS_PER_METER = round(RAW_OUTPUT_DPI / 0.0254)
 WB_CAMERA = "camera"
@@ -58,12 +67,13 @@ RAW_TRANSLATIONS = {
         "open_raw_file": "Open a RAW file",
         "file": "File",
         "save_settings": "Save development settings",
-        "overwrite_source": "Overwrite source JPG",
+        "overwrite_source": "Overwrite source {format}",
         "export": "Export developed image...",
         "close": "Close",
         "raw_development": "RAW development",
         "dependencies_missing": "rawpy and numpy are required.",
         "settings_saved": "Development settings saved",
+        "settings_save_failed": "Could not save development settings.\n\n{error}",
         "save_settings_prompt": "Save development settings",
         "save_settings_before_close": "Development settings have changed. Save before closing?",
         "histogram": "Histogram",
@@ -73,6 +83,7 @@ RAW_TRANSLATIONS = {
         "wb_auto": "Auto WB",
         "wb_custom": "Custom Temp/Tint",
         "half_size_preview": "Half-size preview decode",
+        "fit_preview": "Fit preview to window",
         "temperature": "Temperature",
         "tint": "Tint",
         "output_size": "Output size",
@@ -107,6 +118,8 @@ RAW_TRANSLATIONS = {
         "overwrite_title": "Overwrite",
         "overwrite_confirm": "Overwrite {name} with the developed image?",
         "export_title": "Export developed image",
+        "export_separate_file": "Choose a different name to keep the original image.",
+        "export_format": "Use a JPEG, PNG or TIFF file extension.",
         "rendering_output": "Rendering output...",
         "save_failed": "Could not save.\n\n{path}",
         "saved": "Saved {name}",
@@ -117,12 +130,13 @@ RAW_TRANSLATIONS = {
         "open_raw_file": "RAWファイルを開いています",
         "file": "ファイル",
         "save_settings": "現像設定を保存",
-        "overwrite_source": "元のJPGを上書き保存",
+        "overwrite_source": "元の{format}を上書き保存",
         "export": "現像出力...",
         "close": "閉じる",
         "raw_development": "RAW現像",
         "dependencies_missing": "rawpy と numpy が必要です。",
         "settings_saved": "現像設定を保存しました",
+        "settings_save_failed": "現像設定を保存できませんでした。\n\n{error}",
         "save_settings_prompt": "現像設定を保存",
         "save_settings_before_close": "現像設定が変更されています。閉じる前に保存しますか?",
         "histogram": "ヒストグラム",
@@ -132,6 +146,7 @@ RAW_TRANSLATIONS = {
         "wb_auto": "自動",
         "wb_custom": "色温度/色かぶり補正",
         "half_size_preview": "プレビューを半分サイズでデコード",
+        "fit_preview": "プレビュー全体を表示",
         "temperature": "色温度",
         "tint": "色かぶり補正",
         "output_size": "出力サイズ",
@@ -166,6 +181,8 @@ RAW_TRANSLATIONS = {
         "overwrite_title": "上書き保存",
         "overwrite_confirm": "{name} を現像結果で上書きしますか?",
         "export_title": "現像出力",
+        "export_separate_file": "元の画像を残すため、別のファイル名を指定してください。",
+        "export_format": "JPEG、PNG、TIFF のいずれかの拡張子を指定してください。",
         "rendering_output": "出力をレンダリングしています...",
         "save_failed": "保存できませんでした。\n\n{path}",
         "saved": "{name} を保存しました",
@@ -349,6 +366,7 @@ class EvSliderRow(QWidget):
 
 
 class TrimPreviewLabel(QLabel):
+    resized = Signal()
     trim_drag_started = Signal(QPoint)
     trim_drag_moved = Signal(QPoint)
     trim_drag_finished = Signal(QPoint)
@@ -356,13 +374,18 @@ class TrimPreviewLabel(QLabel):
     def __init__(self, text: str = "") -> None:
         super().__init__(text)
         self._trim_dragging = False
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().resizeEvent(event)
+        self.resized.emit()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt override
         if event.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
             return
 
-        point = self._image_point(event.position().toPoint(), clamp=False)
+        point = self._image_point(event.position().toPoint())
         if point is not None:
             self._trim_dragging = True
             self.trim_drag_started.emit(point)
@@ -373,7 +396,7 @@ class TrimPreviewLabel(QLabel):
         if not self._trim_dragging:
             super().mouseMoveEvent(event)
             return
-        point = self._image_point(event.position().toPoint(), clamp=True)
+        point = self._image_point(event.position().toPoint())
         if point is not None:
             self.trim_drag_moved.emit(point)
 
@@ -382,28 +405,24 @@ class TrimPreviewLabel(QLabel):
             super().mouseReleaseEvent(event)
             return
         self._trim_dragging = False
-        point = self._image_point(event.position().toPoint(), clamp=True)
+        point = self._image_point(event.position().toPoint())
         if point is not None:
             self.trim_drag_finished.emit(point)
 
-    def _image_point(self, point: QPoint, clamp: bool) -> QPoint | None:
+    def _image_point(self, point: QPoint) -> QPoint | None:
         pixmap = self.pixmap()
-        if pixmap is None:
+        if pixmap is None or pixmap.isNull():
             return None
-
-        pixmap_rect = QRect(0, 0, pixmap.width(), pixmap.height())
-        pixmap_rect.moveCenter(self.rect().center())
-        if not clamp and not pixmap_rect.contains(point):
-            return None
-
-        x = min(max(point.x(), pixmap_rect.left()), pixmap_rect.right())
-        y = min(max(point.y(), pixmap_rect.top()), pixmap_rect.bottom())
-        return QPoint(x - pixmap_rect.left(), y - pixmap_rect.top())
+        # A drag from the margins can include the outermost pixel on every side.
+        x = point.x() - (self.width() - pixmap.width()) // 2
+        y = point.y() - (self.height() - pixmap.height()) // 2
+        return QPoint(min(max(x, 0), pixmap.width()), min(max(y, 0), pixmap.height()))
 
 
 class RawDevelopmentWindow(QMainWindow):
     developed = Signal(Path)
-    settings_save_requested = Signal(object)
+    settings_saved = Signal(Path)
+    closed = Signal()
 
     def __init__(
         self,
@@ -411,15 +430,23 @@ class RawDevelopmentWindow(QMainWindow):
         source_image_path: Path | None = None,
         initial_settings: dict | None = None,
         language: str = "en",
+        save_settings: Callable[[Path, Path, dict], object] | None = None,
     ) -> None:
         super().__init__()
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.resize(1280, 860)
         self.raw_path = raw_path
         self.source_image_path = source_image_path
+        self._save_settings = save_settings
         self.language = language if language in RAW_TRANSLATIONS else "en"
+        self._overwrite_label = self._tr(
+            "overwrite_source",
+            format=source_image_path.suffix[1:].upper() if source_image_path else "JPG",
+        )
         self.base_rgb: np.ndarray | None = None
         self.preview_rgb: np.ndarray | None = None
+        self._preview_pixmap = QPixmap()
+        self._display_pixmap = QPixmap()
         self.trim_rect: tuple[float, float, float, float] | None = None
         self._trim_start: tuple[float, float] | None = None
         self._last_saved_settings: dict | None = None
@@ -428,11 +455,15 @@ class RawDevelopmentWindow(QMainWindow):
         self._render_timer.setSingleShot(True)
         self._render_timer.setInterval(120)
         self._render_timer.timeout.connect(self.render_preview)
+        self._adjust_timer = QTimer(self)
+        self._adjust_timer.setSingleShot(True)
+        self._adjust_timer.setInterval(40)
+        self._adjust_timer.timeout.connect(self._render_adjustments)
 
         self.image_label = TrimPreviewLabel(self._tr("open_raw_file"))
         self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.image_label.setMinimumSize(640, 420)
         self.image_label.setStyleSheet("background:#101216;color:#aeb6c2;")
+        self.image_label.resized.connect(self._scale_preview)
         self.image_label.trim_drag_started.connect(self._trim_drag_started)
         self.image_label.trim_drag_moved.connect(self._trim_drag_moved)
         self.image_label.trim_drag_finished.connect(self._trim_drag_finished)
@@ -442,20 +473,26 @@ class RawDevelopmentWindow(QMainWindow):
 
         self.histogram = HistogramWidget()
         histogram_controls = self._build_histogram_controls()
-        controls = self._build_controls()
+        controls = QScrollArea()
+        controls.setWidgetResizable(True)
+        controls.setWidget(self._build_controls())
+        controls.setMinimumWidth(
+            controls.widget().minimumSizeHint().width()
+            + controls.verticalScrollBar().sizeHint().width()
+            + 2 * controls.frameWidth()
+        )
         side = QWidget()
         side_layout = QVBoxLayout(side)
         side_layout.addWidget(histogram_controls)
         side_layout.addWidget(self.histogram)
-        side_layout.addWidget(controls)
-        side_layout.addStretch(1)
+        side_layout.addWidget(controls, 1)
         side_layout.addWidget(self._build_bottom_actions())
 
         splitter = QSplitter()
         splitter.addWidget(scroll)
         splitter.addWidget(side)
-        splitter.setStretchFactor(0, 4)
-        splitter.setStretchFactor(1, 1)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 0)
         self.setCentralWidget(splitter)
         self._build_menu()
         self.setWindowTitle(self._tr("window_title", name=raw_path.name))
@@ -481,11 +518,11 @@ class RawDevelopmentWindow(QMainWindow):
     def _build_menu(self) -> None:
         file_menu = self.menuBar().addMenu(self._tr("file"))
         save_settings_action = QAction(self._tr("save_settings"), self)
-        save_settings_action.setEnabled(self.source_image_path is not None)
+        save_settings_action.setEnabled(self.save_settings_button.isEnabled())
         save_settings_action.triggered.connect(self.save_development_settings)
         file_menu.addAction(save_settings_action)
         file_menu.addSeparator()
-        self.overwrite_action = QAction(self._tr("overwrite_source"), self)
+        self.overwrite_action = QAction(self._overwrite_label, self)
         self.overwrite_action.setEnabled(self.source_image_path is not None)
         self.overwrite_action.triggered.connect(self.overwrite_source_image)
         file_menu.addAction(self.overwrite_action)
@@ -553,47 +590,58 @@ class RawDevelopmentWindow(QMainWindow):
             self._applying_settings = False
 
     def save_development_settings(self) -> bool:
-        if self.source_image_path is None:
+        if self.source_image_path is None or self._save_settings is None:
             return False
         settings = self.current_settings()
-        self.settings_save_requested.emit(
-            {
-                "raw_path": self.raw_path,
-                "source_image_path": self.source_image_path,
-                "settings": settings,
-            }
-        )
-        self._last_saved_settings = dict(settings)
+        try:
+            self._save_settings(self.raw_path, self.source_image_path, settings)
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                self._tr("save_settings_prompt"),
+                self._tr("settings_save_failed", error=exc),
+            )
+            return False
+        self._last_saved_settings = settings
+        self.settings_saved.emit(self.source_image_path)
         self.statusBar().showMessage(self._tr("settings_saved"), 4000)
         return True
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
-        if not self._has_unsaved_settings():
-            event.accept()
-            return
-
-        result = QMessageBox.warning(
-            self,
-            self._tr("save_settings_prompt"),
-            self._tr("save_settings_before_close"),
-            (
-                QMessageBox.StandardButton.Save
-                | QMessageBox.StandardButton.Discard
-                | QMessageBox.StandardButton.Cancel
-            ),
-            QMessageBox.StandardButton.Save,
-        )
-        if result == QMessageBox.StandardButton.Cancel:
-            event.ignore()
-            return
-        if result == QMessageBox.StandardButton.Save and not self.save_development_settings():
-            event.ignore()
-            return
-        event.accept()
+        # Modal prompts run their own event loop. Avoid starting another
+        # decode while the user is deciding whether to close this window.
+        render_pending = self._render_timer.isActive()
+        adjust_pending = self._adjust_timer.isActive()
+        self._render_timer.stop()
+        self._adjust_timer.stop()
+        if self._has_unsaved_settings():
+            result = QMessageBox.warning(
+                self,
+                self._tr("save_settings_prompt"),
+                self._tr("save_settings_before_close"),
+                (
+                    QMessageBox.StandardButton.Save
+                    | QMessageBox.StandardButton.Discard
+                    | QMessageBox.StandardButton.Cancel
+                ),
+                QMessageBox.StandardButton.Save,
+            )
+            if result == QMessageBox.StandardButton.Cancel or (
+                result == QMessageBox.StandardButton.Save and not self.save_development_settings()
+            ):
+                if render_pending:
+                    self.queue_full_render()
+                elif adjust_pending:
+                    self.queue_adjust_render()
+                event.ignore()
+                return
+        self.closed.emit()
+        super().closeEvent(event)
 
     def _has_unsaved_settings(self) -> bool:
         return (
             self.source_image_path is not None
+            and self._save_settings is not None
             and self._last_saved_settings is not None
             and self.current_settings() != self._last_saved_settings
         )
@@ -670,6 +718,9 @@ class RawDevelopmentWindow(QMainWindow):
         self.half_size = QCheckBox(self._tr("half_size_preview"))
         self.half_size.setChecked(True)
         self.half_size.stateChanged.connect(self.queue_full_render)
+        self.fit_preview = QCheckBox(self._tr("fit_preview"))
+        self.fit_preview.setChecked(True)
+        self.fit_preview.toggled.connect(self._scale_preview)
         self.output_size = QComboBox()
         self.output_size.addItem(self._tr("output_half"), OUTPUT_SIZE_HALF)
         self.output_size.addItem(self._tr("output_full"), OUTPUT_SIZE_FULL)
@@ -681,6 +732,7 @@ class RawDevelopmentWindow(QMainWindow):
         raw_form.addRow(self._tr("temperature"), self.temperature)
         raw_form.addRow(self._tr("tint"), self.tint)
         raw_form.addRow("", self.half_size)
+        raw_form.addRow("", self.fit_preview)
         raw_form.addRow(self._tr("output_size"), self.output_size)
         layout.addWidget(raw_box)
 
@@ -766,11 +818,13 @@ class RawDevelopmentWindow(QMainWindow):
         layout = QHBoxLayout(root)
         layout.setContentsMargins(0, 0, 0, 0)
         self.save_settings_button = QPushButton(self._tr("save_settings"))
-        self.save_settings_button.setEnabled(self.source_image_path is not None)
+        self.save_settings_button.setEnabled(
+            self.source_image_path is not None and self._save_settings is not None
+        )
         self.save_settings_button.clicked.connect(self.save_development_settings)
         export_button = QPushButton(self._tr("export"))
         export_button.clicked.connect(self.export_developed_image)
-        overwrite_button = QPushButton(self._tr("overwrite_source"))
+        overwrite_button = QPushButton(self._overwrite_label)
         overwrite_button.setEnabled(self.source_image_path is not None)
         overwrite_button.clicked.connect(self.overwrite_source_image)
         layout.addWidget(self.save_settings_button)
@@ -784,6 +838,7 @@ class RawDevelopmentWindow(QMainWindow):
         )
 
     def queue_full_render(self) -> None:
+        self._adjust_timer.stop()
         self._render_timer.start()
 
     def _custom_wb_value_changed(self) -> None:
@@ -796,6 +851,12 @@ class RawDevelopmentWindow(QMainWindow):
         self.queue_full_render()
 
     def queue_adjust_render(self) -> None:
+        if self._applying_settings or self.base_rgb is None or self._render_timer.isActive():
+            return
+        if not self._adjust_timer.isActive():
+            self._adjust_timer.start()
+
+    def _render_adjustments(self) -> None:
         if self.base_rgb is None:
             return
         self.preview_rgb = self.apply_adjustments(self.base_rgb)
@@ -813,10 +874,10 @@ class RawDevelopmentWindow(QMainWindow):
         self.statusBar().showMessage(self._tr("decoding_raw"))
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            rgb = self._decode_raw(fit_preview=True)
-            self.base_rgb = rgb
-            self.preview_rgb = self.apply_adjustments(rgb)
-            self.update_image()
+            rgb16 = self._decode_raw(half_size=self.half_size.isChecked())
+            self.base_rgb = self._fit_preview(rgb16).astype(np.float32) / 65535.0
+            del rgb16
+            self._render_adjustments()
             self.statusBar().showMessage(self._tr("loaded", name=self.raw_path.name), 4000)
         except Exception as exc:  # pragma: no cover - defensive GUI path
             QMessageBox.warning(
@@ -828,34 +889,18 @@ class RawDevelopmentWindow(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()
 
-    def _decode_raw(self, fit_preview: bool, *, half_size_decode: bool | None = None) -> np.ndarray:
+    def _decode_raw(self, *, half_size: bool) -> np.ndarray:
         with rawpy.imread(str(self.raw_path)) as raw:
-            rgb16 = raw.postprocess(
-                **self._rawpy_params(
-                    fit_preview=fit_preview,
-                    half_size_decode=half_size_decode,
-                )
-            )
-        rgb = rgb16.astype(np.float32) / 65535.0
-        if fit_preview:
-            rgb = self._fit_preview(rgb)
-        return rgb
+            return raw.postprocess(**self._rawpy_params(half_size=half_size))
 
-    def _rawpy_params(
-        self,
-        fit_preview: bool,
-        *,
-        half_size_decode: bool | None = None,
-    ) -> dict:
+    def _rawpy_params(self, *, half_size: bool) -> dict:
         wb_mode = self.wb_mode.currentData()
-        if half_size_decode is None:
-            half_size_decode = fit_preview and self.half_size.isChecked()
         params = {
             "output_bps": 16,
             "no_auto_bright": True,
             "use_camera_wb": wb_mode == WB_CAMERA,
             "use_auto_wb": wb_mode == WB_AUTO,
-            "half_size": half_size_decode,
+            "half_size": half_size,
             "median_filter_passes": 1,
         }
         demosaic_algorithms = getattr(rawpy, "DemosaicAlgorithm", None)
@@ -885,14 +930,21 @@ class RawDevelopmentWindow(QMainWindow):
 
         shadows = self.shadows.value() / 100.0
         highlights = self.highlights.value() / 100.0
-        luma = self._luma(image)[..., None]
-        shadow_mask = np.clip((0.55 - luma) / 0.55, 0.0, 1.0)
-        highlight_mask = np.clip((luma - 0.45) / 0.55, 0.0, 1.0)
-        image += shadow_mask * shadows * 0.35
-        image += highlight_mask * highlights * 0.35
+        if shadows or highlights:
+            luma = self._luma(image)[..., None]
+            if shadows:
+                shadow_mask = np.clip((0.55 - luma) / 0.55, 0.0, 1.0)
+                image += shadow_mask * shadows * 0.35
+            if highlights:
+                highlight_mask = np.clip((luma - 0.45) / 0.55, 0.0, 1.0)
+                image += highlight_mask * highlights * 0.35
 
         contrast = self.contrast.value() / 100.0
-        image = (image - 0.5) * (1.0 + contrast * 1.4) + 0.5
+        if contrast:
+            gain = 1.0 + (contrast * 1.4 if contrast > 0 else contrast)
+            image -= 0.5
+            image *= gain
+            image += 0.5
 
         image[..., 0] *= 1.0 + self.red.value() / 100.0
         image[..., 1] *= 1.0 + self.green.value() / 100.0
@@ -902,9 +954,8 @@ class RawDevelopmentWindow(QMainWindow):
         image[..., 1] *= 1.0 + green_magenta * 0.6
         image[..., 2] *= 1.0 - green_magenta * 0.3
 
-        image = np.clip(image, 0.0, 1.0)
-        image = self._adjust_hue_saturation(image, self.hue.value(), self.saturation.value() / 100.0)
-        return np.clip(image, 0.0, 1.0)
+        np.clip(image, 0.0, 1.0, out=image)
+        return self._adjust_hue_saturation(image, self.hue.value(), self.saturation.value() / 100.0)
 
     def _adjust_hue_saturation(self, image: np.ndarray, hue_degrees: int, saturation: float) -> np.ndarray:
         if hue_degrees == 0 and saturation == 0:
@@ -974,12 +1025,33 @@ class RawDevelopmentWindow(QMainWindow):
     def update_image(self) -> None:
         if self.preview_rgb is None:
             return
-        image = self._to_qimage(self.preview_rgb)
-        pixmap = QPixmap.fromImage(image)
-        self._draw_trim_overlay(pixmap)
+        self._preview_pixmap = QPixmap.fromImage(self._to_qimage(self.preview_rgb))
+        self._scale_preview()
+        self.histogram.set_image(self._crop_to_trim(self.preview_rgb))
+
+    def _scale_preview(self) -> None:
+        if self._preview_pixmap.isNull():
+            return
+        if self.fit_preview.isChecked():
+            self.image_label.setMinimumSize(0, 0)
+            available = (self.image_label.size() - QSize(32, 32)).expandedTo(QSize(1, 1))
+            self._display_pixmap = self._preview_pixmap.scaled(
+                available.boundedTo(self._preview_pixmap.size()),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        else:
+            self.image_label.setMinimumSize(self._preview_pixmap.size())
+            self._display_pixmap = self._preview_pixmap
+        self._update_trim_overlay()
+
+    def _update_trim_overlay(self) -> None:
+        if self._display_pixmap.isNull():
+            return
+        pixmap = QPixmap(self._display_pixmap)
+        if self.trim_rect is not None or self._trim_start is not None:
+            self._draw_trim_overlay(pixmap)
         self.image_label.setPixmap(pixmap)
-        self.image_label.resize(pixmap.size())
-        self.histogram.set_image(self.preview_rgb)
 
     def _trim_drag_started(self, point: QPoint) -> None:
         if self.preview_rgb is None:
@@ -992,8 +1064,9 @@ class RawDevelopmentWindow(QMainWindow):
         self.trim_button.setEnabled(False)
         if self.trim_enabled.isChecked():
             self.trim_enabled.setChecked(False)
+        else:
+            self._update_trim_overlay()
         self.statusBar().showMessage(self._tr("drag_trim"), 4000)
-        self.update_image()
 
     def _trim_drag_moved(self, point: QPoint) -> None:
         if self._trim_start is None:
@@ -1003,7 +1076,7 @@ class RawDevelopmentWindow(QMainWindow):
             return
         self.trim_rect = self._constrained_trim_rect(self._trim_start, normalized)
         self.trim_button.setEnabled(self.trim_rect is not None)
-        self.update_image()
+        self._update_trim_overlay()
 
     def _trim_drag_finished(self, point: QPoint) -> None:
         if self._trim_start is None:
@@ -1017,12 +1090,13 @@ class RawDevelopmentWindow(QMainWindow):
             self.statusBar().showMessage(self._tr("trim_too_small"), 4000)
         else:
             self.statusBar().showMessage(self._tr("trim_selected"), 4000)
-        self.update_image()
+        self._update_trim_overlay()
 
     def _normalized_preview_point(self, point: QPoint) -> tuple[float, float] | None:
         if self.preview_rgb is None:
             return None
-        height, width = self.preview_rgb.shape[:2]
+        width = self._display_pixmap.width()
+        height = self._display_pixmap.height()
         if width <= 0 or height <= 0:
             return None
         x = min(max(point.x() / width, 0.0), 1.0)
@@ -1087,7 +1161,6 @@ class RawDevelopmentWindow(QMainWindow):
             return
         self.trim_enabled.setChecked(True)
         self.statusBar().showMessage(self._tr("trim_enabled"), 4000)
-        self.update_image()
 
     def _trim_enabled_changed(self) -> None:
         if self.trim_enabled.isChecked() and self.trim_rect is None:
@@ -1096,7 +1169,9 @@ class RawDevelopmentWindow(QMainWindow):
             self.trim_enabled.blockSignals(False)
             self.statusBar().showMessage(self._tr("select_trim_before_enable"), 4000)
             return
-        self.update_image()
+        self._update_trim_overlay()
+        if self.preview_rgb is not None:
+            self.histogram.set_image(self._crop_to_trim(self.preview_rgb))
 
     def _draw_trim_overlay(self, pixmap: QPixmap) -> None:
         painter = QPainter(pixmap)
@@ -1147,41 +1222,58 @@ class RawDevelopmentWindow(QMainWindow):
         y2 = round(bottom * pixmap.height())
         return QRect(x1, y1, max(1, x2 - x1), max(1, y2 - y1))
 
-    def overwrite_source_image(self) -> None:
-        if self.source_image_path is None:
-            return
-        if QMessageBox.question(
+    def _confirm_overwrite(self, path: Path) -> bool:
+        return QMessageBox.question(
             self,
             self._tr("overwrite_title"),
-            self._tr("overwrite_confirm", name=self.source_image_path.name),
-        ) != QMessageBox.StandardButton.Yes:
+            self._tr("overwrite_confirm", name=path.name),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) == QMessageBox.StandardButton.Yes
+
+    def overwrite_source_image(self) -> None:
+        if self.source_image_path is None or not self._confirm_overwrite(self.source_image_path):
             return
         self._save_developed_image(self.source_image_path)
 
     def export_developed_image(self) -> None:
-        default = self.source_image_path or self.raw_path.with_suffix(".jpg")
-        path, _selected_filter = QFileDialog.getSaveFileName(
+        source = self.source_image_path or self.raw_path
+        default = source.with_name(f"{source.stem}_developed.jpg")
+        name, selected_filter = QFileDialog.getSaveFileName(
             self,
             self._tr("export_title"),
             str(default),
-            "JPEG (*.jpg *.jpeg);;PNG (*.png);;TIFF (*.tif *.tiff)",
+            ";;".join(EXPORT_FILTERS),
         )
-        if path:
-            self._save_developed_image(Path(path))
+        if not name:
+            return
+        path = Path(name)
+        added_suffix = not path.suffix
+        if added_suffix:
+            path = path.with_suffix(EXPORT_FILTERS.get(selected_filter, ".jpg"))
+        if path.suffix.casefold() not in {".jpg", ".jpeg", *HIGH_DEPTH_SUFFIXES}:
+            QMessageBox.warning(self, self._tr("export_title"), self._tr("export_format"))
+            return
+        if path.resolve() == source.resolve():
+            QMessageBox.warning(self, self._tr("export_title"), self._tr("export_separate_file"))
+            return
+        # The save dialog only checked the name before we appended a suffix.
+        if added_suffix and path.exists() and not self._confirm_overwrite(path):
+            return
+        self._save_developed_image(path)
 
     def _save_developed_image(self, path: Path) -> None:
+        if path.resolve() == self.raw_path.resolve():
+            QMessageBox.warning(self, self._tr("export_title"), self._tr("export_separate_file"))
+            return
         self.statusBar().showMessage(self._tr("rendering_output"))
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            full_rgb = self._decode_raw(
-                fit_preview=False,
-                half_size_decode=self.output_size.currentData() == OUTPUT_SIZE_HALF,
-            )
-            adjusted = self.apply_adjustments(full_rgb)
-            image = self._to_qimage(self._crop_to_trim(adjusted))
+            image = self._render_output(high_depth=path.suffix.casefold() in HIGH_DEPTH_SUFFIXES)
             image.setDotsPerMeterX(RAW_OUTPUT_DOTS_PER_METER)
             image.setDotsPerMeterY(RAW_OUTPUT_DOTS_PER_METER)
             if not self._write_image(path, image):
+                self.statusBar().clearMessage()
                 QMessageBox.critical(
                     self,
                     self._tr("raw_development"),
@@ -1191,6 +1283,7 @@ class RawDevelopmentWindow(QMainWindow):
             self.statusBar().showMessage(self._tr("saved", name=path.name), 4000)
             self.developed.emit(path)
         except Exception as exc:  # pragma: no cover - defensive GUI path
+            self.statusBar().clearMessage()
             QMessageBox.critical(
                 self,
                 self._tr("raw_development"),
@@ -1199,12 +1292,49 @@ class RawDevelopmentWindow(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()
 
+    def _render_output(self, *, high_depth: bool) -> QImage:
+        rgb16 = self._decode_raw(half_size=self.output_size.currentData() == OUTPUT_SIZE_HALF)
+        cropped = self._crop_to_trim(rgb16)
+        height, width = cropped.shape[:2]
+        if high_depth:
+            image = QImage(width, height, QImage.Format.Format_RGBX64)
+            dtype, channels, maximum = np.uint16, 4, 65535.0
+        else:
+            image = QImage(width, height, QImage.Format.Format_RGB888)
+            dtype, channels, maximum = np.uint8, 3, 255.0
+        if image.isNull():
+            raise MemoryError(f"{width} × {height}")
+
+        # Adjustments are pixel-local. Bound the floating-point intermediates
+        # and write directly into the QImage, accounting for scanline padding.
+        item_size = np.dtype(dtype).itemsize
+        pixels = np.ndarray(
+            (height, width, channels),
+            dtype=dtype,
+            buffer=image.bits(),
+            strides=(image.bytesPerLine(), channels * item_size, item_size),
+        )
+        if high_depth:
+            pixels[..., 3] = 65535
+        rows = max(1, OUTPUT_BLOCK_PIXELS // width)
+        for start in range(0, height, rows):
+            block = cropped[start : start + rows].astype(np.float32) / 65535.0
+            adjusted = self.apply_adjustments(block)
+            pixels[start : start + rows, :, :3] = adjusted * maximum + 0.5
+        return image
+
     @staticmethod
     def _write_image(path: Path, image: QImage) -> bool:
-        writer = QImageWriter(str(path))
+        output = QSaveFile(str(path))
+        if not output.open(QIODevice.OpenModeFlag.WriteOnly):
+            return False
+        writer = QImageWriter(output, path.suffix[1:].lower().encode("ascii"))
         if path.suffix.casefold() in {".jpg", ".jpeg"}:
             writer.setQuality(JPEG_OUTPUT_QUALITY)
-        return writer.write(image)
+        if not writer.write(image):
+            output.cancelWriting()
+            return False
+        return output.commit()
 
     @staticmethod
     def _to_qimage(rgb: np.ndarray) -> QImage:
@@ -1232,19 +1362,7 @@ class RawDevelopmentWindow(QMainWindow):
         return image[y1:y2, x1:x2, :]
 
     def reset_adjustments(self) -> None:
-        for row in (
-            self.contrast,
-            self.highlights,
-            self.shadows,
-            self.hue,
-            self.saturation,
-            self.green_magenta,
-            self.red,
-            self.green,
-            self.blue,
-        ):
-            row.setValue(0)
-        self.brightness_ev.set_ev(0.0)
-        self.temperature.setValue(5500)
-        self.tint.setValue(0)
+        settings = self.current_settings()
+        keep = ("half_size", "output_size", "trim_enabled", "trim_rect", "trim_aspect")
+        self.apply_settings({key: settings[key] for key in keep})
         self.queue_adjust_render()
