@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Callable
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QImage,
@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSlider,
     QVBoxLayout,
     QWidget,
@@ -277,6 +278,10 @@ class ImageEditorWindow(QMainWindow):
         self.output_preview = QLabel()
         self.output_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.output_preview.setMinimumSize(300, 220)
+        self.output_preview.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored
+        )
+        self.output_preview.installEventFilter(self)
         self.output_preview.setStyleSheet("background: #202124; color: #d7dce2;")
         self.output_preview.setToolTip(self._tr("output_help"))
         self.status = QLabel()
@@ -524,17 +529,18 @@ class ImageEditorWindow(QMainWindow):
             self.output_preview.setPixmap(QPixmap())
             self.output_preview.setText(self._tr("preview_unavailable"))
             return
-        pixmap = QPixmap.fromImage(self._output_image).scaled(
-            self.output_preview.size(),
+        preview = self._output_image.scaled(
+            self.output_preview.contentsRect().size(),
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
         self.output_preview.setText("")
-        self.output_preview.setPixmap(pixmap)
+        self.output_preview.setPixmap(QPixmap.fromImage(preview))
 
-    def resizeEvent(self, event) -> None:  # noqa: N802
-        super().resizeEvent(event)
-        self._fit_output_preview()
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.Resize and watched is self.output_preview:
+            self._fit_output_preview()
+        return super().eventFilter(watched, event)
 
     def _copy(self) -> None:
         if self._output_image.isNull():

@@ -88,6 +88,20 @@ class ImageEditorTest(unittest.TestCase):
         self.assertGreater(edge, 0)
         self.assertLess(edge, 255)
 
+    def test_output_fits_on_first_show_and_after_layout_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = self._source_image(Path(directory))
+            window = ImageEditorWindow(source, {}, lambda image, _path: image)
+            self.addCleanup(window.close)
+            preview = window.output_preview
+            for show in (window.show, window.showMaximized, window.showNormal):
+                show()
+                QApplication.processEvents()
+                expected = window._output_image.size().scaled(
+                    preview.contentsRect().size(), Qt.AspectRatioMode.KeepAspectRatio
+                )
+                self.assertEqual(preview.pixmap().size(), expected)
+
     def test_output_preview_copy_and_save_use_output_renderer(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             directory = Path(temporary_directory)
