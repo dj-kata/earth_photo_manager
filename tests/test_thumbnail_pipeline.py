@@ -10,12 +10,14 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import QSize, QTimer
 from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QApplication
 
 from src import app_paths, main_window
-from src.settings import THUMBNAIL_GENERATION_FOLDER, THUMBNAIL_GENERATION_VISIBLE
-from src.thumbnail_cache import load_thumbnail_for_display
+from src.settings import AppSettings, THUMBNAIL_GENERATION_FOLDER, THUMBNAIL_GENERATION_VISIBLE
+from src.thumbnail_cache import _save_image_thumbnail, load_thumbnail_for_display
+from src.thumbnail_storage import CUSTOM_CACHE_FOLDER
 
 
 class ThumbnailPipelineTests(unittest.TestCase):
@@ -142,6 +144,195 @@ class ThumbnailPipelineTests(unittest.TestCase):
         self.assertEqual(cache, new_cache)
         self.assertIsNotNone(rebuilt)
         self.assertGreater(rebuilt.pixelColor(20, 20).blue(), 230)
+
+    def test_view_menu_changes_size_keeps_selection_and_reuses_small_cache(self):
+        album = self.album("photos", 1)
+        path = album / "0000.jpg"
+        self.assertTrue(self.image().scaled(800, 600).save(str(path), "JPG"))
+        view = self.window
+        view.load_folder_images(album)
+        view.file_list.setCurrentRow(0)
+        actions = view.thumbnail_size_group.actions()
+        self.assertEqual([a.data() for a in actions], ["small", "medium", "large"])
+        self.assertEqual(view.thumbnail_size_group.checkedAction().data(), "small")
+        files = []
+        for index, size in [(0, QSize(160, 120)), (1, QSize(240, 180)),
+                            (2, QSize(320, 240)), (0, QSize(160, 120))]:
+            actions[index].trigger()
+            self.wait_for(lambda: str(path) in view.thumbnail_applied_paths_by_source)
+            files.append(view.thumbnail_applied_paths_by_source[str(path)])
+            self.assertEqual(view.file_list.iconSize(), size)
+            self.assertEqual(view.file_list.gridSize(), size + QSize(30, 48))
+            self.assertEqual(view.placeholder_icon.availableSizes(), [size])
+            self.assertEqual(view.thumbnail_decoded_images[path][1].size(), size)
+            self.assertEqual(view._current_image().path, path)
+            self.assertEqual(AppSettings().thumbnail_size(), actions[index].data())
+        self.assertEqual(files[0], files[-1])
+        self.assertEqual(len(set(files)), 3)
+        view.settings.qsettings().setValue("thumbnail_size", "unknown")
+        self.assertEqual(AppSettings().thumbnail_size(), "small")
+
+    def test_settings_size_survives_restart_but_cancel_does_not_apply(self):
+        view = self.window
+        view._set_language("ja")
+
+        def choose(dialog):
+            self.assertEqual(dialog.thumbnail_size(), "small")
+            self.assertFalse(dialog._has_unsaved_changes())
+            dialog.thumbnail_size_combo.setCurrentIndex(2)
+            self.assertTrue(dialog._has_unsaved_changes())
+            return result
+
+        with patch.object(main_window.SettingsDialog, "exec", choose):
+            result = main_window.QDialog.DialogCode.Rejected
+            view.settings_action.trigger()
+            self.assertEqual(view.thumbnail_size, "small")
+            result = main_window.QDialog.DialogCode.Accepted
+            view.settings_action.trigger()
+        self.assertEqual(view.thumbnail_size_group.checkedAction().data(), "large")
+        view.settings.qsettings().sync()
+        reopened = main_window.MainWindow()
+        try:
+            self.assertEqual(reopened.file_list.iconSize(), QSize(320, 240))
+            self.assertTrue(reopened.thumbnail_size_group.checkedAction().text().startswith("大"))
+        finally:
+            reopened.close()
+
+    def test_large_preset_does_not_cache_an_undersized_embedded_preview(self):
+        cache = self.root / "preview.jpg"
+        self.assertFalse(_save_image_thumbnail(self.image(), cache, QSize(320, 240)))
+        self.assertFalse(cache.exists())
+        self.assertTrue(_save_image_thumbnail(self.image(), cache, QSize(160, 120)))
+
+    def test_size_switch_ignores_old_worker_and_requeues_background_images(self):
+        album = self.album("photos", 20)
+        view = self.window
+        view.thumbnail_generation_mode = THUMBNAIL_GENERATION_FOLDER
+        release = threading.Event()
+        calls = []
+
+        def worker(path, _cache, width, height, *, decode):
+            calls.append((path, width))
+            if width == 160:
+                release.wait(4)
+            return f"{path}-{width}", self.image().scaled(width, height) if decode else None
+
+        with patch.object(main_window, "load_thumbnail_for_display", worker):
+            try:
+                view.load_folder_images(album)
+                self.wait_for(lambda: bool(calls))
+                view.thumbnail_size_group.actions()[1].trigger()
+                release.set()
+                self.wait_for(lambda: len(view.thumbnail_finished_paths) == 20)
+                self.wait_for(lambda: bool(view.thumbnail_applied_paths_by_source))
+                self.assertEqual({p for p, w in calls if w == 240}, set(album.iterdir()))
+                self.assertTrue(all(
+                    value.endswith("-240")
+                    for value in view.thumbnail_applied_paths_by_source.values()
+                ))
+            finally:
+                release.set()
+
+    def test_cache_browse_move_reuse_and_restore_default(self):
+        album = self.album("photos", 1)
+        path = album / "0000.jpg"
+        self.assertTrue(self.image().save(str(path), "JPG"))
+        view = self.window
+        view.load_folder_images(album)
+        self.wait_for(lambda: str(path) in view.thumbnail_applied_paths_by_source)
+        old = view.thumbnail_cache.cached_path_for(path)
+        original = old.read_bytes()
+        destination = self.root / "別ドライブ" / CUSTOM_CACHE_FOLDER
+        destination.parent.mkdir()
+        target = destination / old.relative_to(app_paths.thumbnail_dir())
+
+        def accept(dialog):
+            self.assertFalse(dialog.move_cache_checkbox.isEnabled())
+            self.assertEqual(dialog.thumbnail_cache_dir(), app_paths.thumbnail_dir())
+            dialog._choose_thumbnail_cache()
+            self.assertTrue(dialog.move_cache_checkbox.isEnabled())
+            self.assertTrue(dialog._has_unsaved_changes())
+            return main_window.QDialog.DialogCode.Accepted
+
+        with (
+            patch.object(main_window.QFileDialog, "getExistingDirectory",
+                         return_value=str(destination.parent)),
+            patch.object(main_window.SettingsDialog, "exec", accept),
+            patch("src.thumbnail_cache.create_thumbnail_file",
+                  side_effect=AssertionError("should reuse copied thumbnail")),
+        ):
+            view.settings_action.trigger()
+            self.wait_for(lambda: str(path) in view.thumbnail_applied_paths_by_source)
+        self.assertEqual(view.thumbnail_cache.cache_dir, destination)
+        self.assertEqual(view.settings.thumbnail_cache_dir(), destination)
+        self.assertEqual(view.thumbnail_applied_paths_by_source[str(path)], str(target))
+        self.assertFalse(old.exists())
+        self.assertEqual(target.read_bytes(), original)
+        reopened = main_window.MainWindow()
+        try:
+            self.assertEqual(reopened.thumbnail_cache.cache_dir, destination)
+        finally:
+            reopened.close()
+            reopened.thumbnail_executor.shutdown(wait=True)
+
+        def reset(dialog):
+            self.assertEqual(dialog.thumbnail_cache_dir(), destination)
+            dialog._set_thumbnail_cache_dir(app_paths.thumbnail_dir())
+            dialog.move_cache_checkbox.setChecked(False)
+            dialog.thumbnail_size_combo.setCurrentIndex(1)
+            return main_window.QDialog.DialogCode.Accepted
+
+        with patch.object(main_window.SettingsDialog, "exec", reset):
+            view.settings_action.trigger()
+        self.wait_for(lambda: str(path) in view.thumbnail_applied_paths_by_source)
+        self.assertEqual(view.thumbnail_cache.cache_dir, app_paths.thumbnail_dir())
+        self.assertEqual(view.thumbnail_size, "medium")
+        self.assertEqual(AppSettings().thumbnail_cache_dir(), app_paths.thumbnail_dir())
+        self.assertTrue(target.is_file())
+        self.assertIsNotNone(view.thumbnail_cache.cached_path_for(path))
+
+    def test_migration_waits_for_active_writes_and_does_not_block_ui(self):
+        album = self.album("photos", 1)
+        path = album / "0000.jpg"
+        self.assertTrue(self.image().save(str(path), "JPG"))
+        view = self.window
+        release = threading.Event()
+        started = threading.Event()
+        destination = self.root / "cache"
+
+        def delayed(*args, **kwargs):
+            started.set()
+            release.wait(3)
+            return load_thumbnail_for_display(*args, **kwargs)
+
+        with patch.object(main_window, "load_thumbnail_for_display", delayed):
+            view.load_folder_images(album)
+            self.wait_for(started.is_set)
+            old = view.thumbnail_cache.path_for(path)
+            QTimer.singleShot(30, release.set)
+            self.assertTrue(view._change_thumbnail_cache(destination, True))
+            self.assertTrue(release.is_set())
+            view._apply_thumbnail_settings("small", THUMBNAIL_GENERATION_VISIBLE,
+                                           cache_changed=True)
+            self.wait_for(lambda: str(path) in view.thumbnail_applied_paths_by_source)
+        self.assertFalse(old.exists())
+        self.assertIsNotNone(view.thumbnail_cache.cached_path_for(path))
+        self.assertEqual(view.thumbnail_applied_paths_by_source[str(path)],
+                         str(view.thumbnail_cache.path_for(path)))
+
+    def test_cache_move_failure_resumes_old_directory(self):
+        album = self.album("photos", 1)
+        path = album / "0000.jpg"
+        self.assertTrue(self.image().save(str(path), "JPG"))
+        view = self.window
+        view.load_folder_images(album)
+        with patch.object(main_window.QMessageBox, "warning") as warning:
+            self.assertFalse(view._change_thumbnail_cache(path, True))
+            warning.assert_called_once()
+        self.wait_for(lambda: str(path) in view.thumbnail_applied_paths_by_source)
+        self.assertEqual(AppSettings().thumbnail_cache_dir(), app_paths.thumbnail_dir())
+        self.assertEqual(view.thumbnail_cache.cache_dir, app_paths.thumbnail_dir())
+        self.assertFalse(view.thumbnail_cache_changing)
 
     def test_whole_folder_mode_generates_offscreen_jpegs(self):
         album = self.album("photos", 36)
