@@ -160,6 +160,13 @@ class TweetTextSettings:
         return " "
 
 
+@dataclass(frozen=True)
+class ImageEditorSettings:
+    shape: str = "rectangle"
+    blur: int = 10
+    mosaic: int = 16
+
+
 class AppSettings:
     def __init__(self) -> None:
         self._settings = QSettings(
@@ -346,6 +353,23 @@ class AppSettings:
         )
         self._settings.setValue("slideshow/transition_mode", transition_mode)
         self._settings.setValue("slideshow/loop_enabled", settings.loop_enabled)
+
+    def image_editor_settings(self) -> ImageEditorSettings:
+        defaults = ImageEditorSettings()
+        return ImageEditorSettings(
+            shape=str(self._settings.value("image_editor/shape", defaults.shape)),
+            blur=max(1, min(300, self._setting_int("image_editor/blur", defaults.blur))),
+            mosaic=max(2, min(200, self._setting_int("image_editor/mosaic", defaults.mosaic))),
+        )
+
+    def set_image_editor_shape(self, shape: str) -> None:
+        self._settings.setValue("image_editor/shape", shape)
+
+    def set_image_editor_blur(self, amount: int) -> None:
+        self._settings.setValue("image_editor/blur", amount)
+
+    def set_image_editor_mosaic(self, amount: int) -> None:
+        self._settings.setValue("image_editor/mosaic", amount)
 
     def photo_editorial_font_size(self) -> int:
         return max(

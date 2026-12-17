@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 import numpy as np
-from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSignalBlocker, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QImage,
@@ -16,9 +17,11 @@ from PySide6.QtGui import (
     QPainterPath,
     QPen,
     QPixmap,
+    QShortcut,
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QFormLayout,
@@ -35,13 +38,27 @@ from PySide6.QtWidgets import (
 )
 
 
-TOOL_CROP = "crop"
+from src.settings import AppSettings, ImageEditorSettings
+
+
+CANVAS_MARGIN = 50
 TOOL_RECTANGLE = "rectangle"
 TOOL_ELLIPSE = "ellipse"
 TOOL_FREEHAND = "freehand"
 
 
+@dataclass
+class EditSnapshot:
+    image: QImage
+    crop: QRect
+    crop_enabled: bool
+    selection: QPainterPath
+    tool_index: int
+    aspect_index: int
+
+
 class SelectionCanvas(QWidget):
+    selection_starting = Signal()
     selection_changed = Signal(bool)
 
     def __init__(self) -> None:
@@ -51,7 +68,9 @@ class SelectionCanvas(QWidget):
         self.setStyleSheet("background: #202124;")
         self._image = QImage()
         self._tool = TOOL_RECTANGLE
-        self._crop_aspect: float | None = None
+        self._selection_aspect: float | None = None
+        self.output_crop = QRect()
+        self.previewing = False
         self._selection = QPainterPath()
         self._start: QPointF | None = None
         self._points: list[QPointF] = []
@@ -66,26 +85,43 @@ class SelectionCanvas(QWidget):
         self._tool = tool
         self.clear_selection()
 
-    def set_crop_aspect(self, aspect: float | None) -> None:
-        self._crop_aspect = aspect
-        if self._tool == TOOL_CROP:
+    def set_selection_aspect(self, aspect: float | None) -> None:
+        self._selection_aspect = aspect
+        if self._tool != TOOL_FREEHAND:
             self.clear_selection()
 
     def selection_path(self) -> QPainterPath:
-        return QPainterPath(self._selection)
+        # Clip the completed shape, not the points defining an ellipse or loop.
+        image_rect = QRectF(self._image.rect())
+        if image_rect.contains(self._selection.boundingRect()):
+            return QPainterPath(self._selection)
+        boundary = QPainterPath()
+        boundary.addRect(image_rect)
+        return self._selection.intersected(boundary)
 
     def clear_selection(self) -> None:
+        self.restore_selection(QPainterPath())
+
+    def selection_outline(self) -> QPainterPath:
+        bounds = self.selection_path().boundingRect()
+        if bounds.width() < 2 or bounds.height() < 2:
+            return QPainterPath()
+        return QPainterPath(self._selection)
+
+    def restore_selection(self, path: QPainterPath) -> None:
         self._start = None
         self._points = []
-        self._selection = QPainterPath()
-        self.selection_changed.emit(False)
+        self._selection = QPainterPath(path)
+        self.selection_changed.emit(not path.isEmpty())
         self.update()
 
     def _image_rect(self) -> QRectF:
         if self._image.isNull() or self.width() <= 0 or self.height() <= 0:
             return QRectF()
         size = QSize(self._image.size())
-        size.scale(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
+        # Leave room to start a drag beyond any of the four edges.
+        available = self.size() - QSize(2 * CANVAS_MARGIN, 2 * CANVAS_MARGIN)
+        size.scale(available, Qt.AspectRatioMode.KeepAspectRatio)
         return QRectF(
             (self.width() - size.width()) / 2.0,
             (self.height() - size.height()) / 2.0,
@@ -95,17 +131,14 @@ class SelectionCanvas(QWidget):
 
     def _to_image_point(self, position: QPointF) -> QPointF | None:
         target = self._image_rect()
-        if target.isEmpty() or not target.contains(position):
+        if target.isEmpty():
             return None
         x = (position.x() - target.left()) * self._image.width() / target.width()
         y = (position.y() - target.top()) * self._image.height() / target.height()
-        return QPointF(
-            min(max(x, 0.0), float(self._image.width())),
-            min(max(y, 0.0), float(self._image.height())),
-        )
+        return QPointF(x, y)
 
     def _constrained_end(self, start: QPointF, end: QPointF) -> QPointF:
-        aspect = self._crop_aspect if self._tool == TOOL_CROP else None
+        aspect = self._selection_aspect
         if aspect is None:
             return end
         dx = end.x() - start.x()
@@ -116,6 +149,9 @@ class SelectionCanvas(QWidget):
             dy = math.copysign(abs(dx) / aspect, dy or 1.0)
         else:
             dx = math.copysign(abs(dy) * aspect, dx or 1.0)
+        image_rect = QRectF(self._image.rect())
+        if not image_rect.contains(start) or not image_rect.contains(end):
+            return QPointF(start.x() + dx, start.y() + dy)
         scale = 1.0
         if dx < 0:
             scale = min(scale, start.x() / -dx)
@@ -147,10 +183,11 @@ class SelectionCanvas(QWidget):
             else:
                 path.addRect(rect)
         self._selection = path
+        bounds = self.selection_path().boundingRect()
         self.selection_changed.emit(
-            not path.isEmpty()
-            and path.boundingRect().width() >= 2.0
-            and path.boundingRect().height() >= 2.0
+            (self._tool != TOOL_FREEHAND or len(self._points) >= 3)
+            and bounds.width() >= 2.0
+            and bounds.height() >= 2.0
         )
         self.update()
 
@@ -161,9 +198,10 @@ class SelectionCanvas(QWidget):
         point = self._to_image_point(event.position())
         if point is None:
             return
+        self.selection_starting.emit()
+        self.clear_selection()
         self._start = point
         self._points = [point]
-        self._selection = QPainterPath()
         event.accept()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
@@ -198,7 +236,7 @@ class SelectionCanvas(QWidget):
         target = self._image_rect()
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         painter.drawImage(target, self._image)
-        if self._selection.isEmpty():
+        if self._selection.isEmpty() and self.output_crop.isEmpty():
             return
         painter.save()
         painter.translate(target.left(), target.top())
@@ -206,8 +244,16 @@ class SelectionCanvas(QWidget):
             target.width() / self._image.width(),
             target.height() / self._image.height(),
         )
-        painter.fillPath(self._selection, QColor(0, 120, 215, 55))
         scale = max(target.width() / self._image.width(), 0.001)
+        if not self.output_crop.isEmpty():
+            shade = QPainterPath()
+            shade.addRect(QRectF(self._image.rect()))
+            shade.addRect(QRectF(self.output_crop))
+            painter.fillPath(shade, QColor(0, 0, 0, 115))
+            painter.setPen(QPen(QColor("#ffcf57"), 1.5 / scale))
+            painter.drawRect(QRectF(self.output_crop))
+        if not self.previewing:
+            painter.fillPath(self.selection_path(), QColor(0, 120, 215, 55))
         painter.setPen(QPen(QColor("#ffffff"), 2.0 / scale, Qt.PenStyle.DashLine))
         painter.drawPath(self._selection)
         painter.restore()
@@ -223,6 +269,7 @@ class ImageEditorWindow(QMainWindow):
         source_path: Path,
         texts: dict[str, str],
         output_renderer: Callable[[QImage, Path], QImage],
+        settings: AppSettings | None = None,
     ) -> None:
         super().__init__()
         self.source_path = source_path
@@ -233,43 +280,64 @@ class ImageEditorWindow(QMainWindow):
             raise ValueError(self._tr("load_failed", error=source_path))
         self._image = QImage(self._original)
         self._output_image = QImage()
-        self._undo_stack: list[QImage] = []
+        self._preview_slider: QSlider | None = None
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(40)
+        self._preview_timer.timeout.connect(self._render_preview)
+        self._crop = QRect()
+        self._undo_stack: list[EditSnapshot] = []
 
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setWindowTitle(self._tr("window_title", name=source_path.name))
         self.resize(1180, 760)
 
         self.canvas = SelectionCanvas()
+        initial = settings.image_editor_settings() if settings else ImageEditorSettings()
         self.tool_combo = QComboBox()
         for key, tool in (
-            ("tool_crop", TOOL_CROP),
             ("tool_rectangle", TOOL_RECTANGLE),
             ("tool_ellipse", TOOL_ELLIPSE),
             ("tool_freehand", TOOL_FREEHAND),
         ):
             self.tool_combo.addItem(self._tr(key), tool)
+        self.tool_combo.setCurrentIndex(max(0, self.tool_combo.findData(initial.shape)))
         self.aspect_combo = QComboBox()
         for label, value in (
             (self._tr("aspect_free"), None),
             ("1:1", 1.0),
             ("3:2", 3.0 / 2.0),
             ("4:3", 4.0 / 3.0),
+            ("3:4", 3.0 / 4.0),
             ("16:9", 16.0 / 9.0),
+            ("9:16", 9.0 / 16.0),
         ):
             self.aspect_combo.addItem(label, value)
 
         self.blur_slider = QSlider(Qt.Orientation.Horizontal)
-        self.blur_slider.setRange(1, 30)
-        self.blur_slider.setValue(10)
-        self.blur_value = QLabel("10")
+        self.blur_slider.setRange(1, 300)
+        self.blur_slider.setValue(initial.blur)
+        self.blur_value = QLabel(str(self.blur_slider.value()))
         self.mosaic_slider = QSlider(Qt.Orientation.Horizontal)
-        self.mosaic_slider.setRange(2, 100)
-        self.mosaic_slider.setValue(16)
-        self.mosaic_value = QLabel("16")
+        self.mosaic_slider.setRange(2, 200)
+        self.mosaic_slider.setValue(initial.mosaic)
+        self.mosaic_value = QLabel(str(self.mosaic_slider.value()))
+
+        if settings is not None:
+            self.tool_combo.currentIndexChanged.connect(
+                lambda index: settings.set_image_editor_shape(self.tool_combo.itemData(index))
+            )
+            self.blur_slider.valueChanged.connect(settings.set_image_editor_blur)
+            self.mosaic_slider.valueChanged.connect(settings.set_image_editor_mosaic)
 
         self.crop_button = QPushButton(self._tr("apply_crop"))
+        self.crop_enabled = QCheckBox(self._tr("crop_enabled"))
         self.blur_button = QPushButton(self._tr("apply_blur"))
         self.mosaic_button = QPushButton(self._tr("apply_mosaic"))
+        self.cancel_preview_button = QPushButton(self._tr("cancel_preview"))
+        self.cancel_shortcut = QShortcut("Esc", self)
+        self.cancel_shortcut.activated.connect(self._cancel_preview)
+        self.cancel_preview_button.setEnabled(False)
         self.clear_button = QPushButton(self._tr("clear_selection"))
         self.undo_button = QPushButton(self._tr("undo"))
         self.reset_button = QPushButton(self._tr("reset"))
@@ -304,12 +372,13 @@ class ImageEditorWindow(QMainWindow):
         selection_form = QFormLayout(selection_group)
         selection_form.addRow(self._tr("tool"), self.tool_combo)
         selection_form.addRow(self._tr("aspect"), self.aspect_combo)
-        selection_form.addRow("", self.crop_button)
         selection_form.addRow("", self.clear_button)
         controls_layout.addWidget(selection_group)
 
         effect_group = QGroupBox(self._tr("effects"))
         effect_layout = QFormLayout(effect_group)
+        effect_layout.addRow(self.crop_button)
+        effect_layout.addRow(self.crop_enabled)
         blur_row = QWidget()
         blur_layout = QHBoxLayout(blur_row)
         blur_layout.setContentsMargins(0, 0, 0, 0)
@@ -324,6 +393,7 @@ class ImageEditorWindow(QMainWindow):
         mosaic_layout.addWidget(self.mosaic_value)
         effect_layout.addRow(self._tr("mosaic_size"), mosaic_row)
         effect_layout.addRow("", self.mosaic_button)
+        effect_layout.addRow(self.cancel_preview_button)
         controls_layout.addWidget(effect_group)
 
         history_row = QHBoxLayout()
@@ -348,14 +418,18 @@ class ImageEditorWindow(QMainWindow):
     def _connect_signals(self) -> None:
         self.tool_combo.currentIndexChanged.connect(self._tool_changed)
         self.aspect_combo.currentIndexChanged.connect(self._aspect_changed)
-        self.canvas.selection_changed.connect(self._update_controls)
-        self.blur_slider.valueChanged.connect(
-            lambda value: self.blur_value.setText(str(value))
-        )
-        self.mosaic_slider.valueChanged.connect(
-            lambda value: self.mosaic_value.setText(str(value))
-        )
+        self.canvas.selection_starting.connect(self._commit_preview)
+        self.canvas.selection_changed.connect(self._selection_changed)
+        for slider, label in (
+            (self.blur_slider, self.blur_value),
+            (self.mosaic_slider, self.mosaic_value),
+        ):
+            slider.valueChanged.connect(label.setNum)
+            slider.valueChanged.connect(lambda _, s=slider: self._preview_effect(s))
+            slider.sliderPressed.connect(lambda s=slider: self._preview_effect(s))
+        self.cancel_preview_button.clicked.connect(self._cancel_preview)
         self.crop_button.clicked.connect(self._apply_crop)
+        self.crop_enabled.clicked.connect(self._toggle_crop)
         self.blur_button.clicked.connect(self._apply_blur)
         self.mosaic_button.clicked.connect(self._apply_mosaic)
         self.clear_button.clicked.connect(self.canvas.clear_selection)
@@ -377,31 +451,102 @@ class ImageEditorWindow(QMainWindow):
     def _tool_changed(self) -> None:
         tool = str(self.tool_combo.currentData())
         self.canvas.set_tool(tool)
-        self.aspect_combo.setEnabled(tool == TOOL_CROP)
-        self._update_controls(False)
+        self.aspect_combo.setEnabled(tool != TOOL_FREEHAND)
+        self.crop_button.setText(
+            self._tr("apply_crop" if tool == TOOL_RECTANGLE else "crop_bounds")
+        )
 
     def _aspect_changed(self) -> None:
         value = self.aspect_combo.currentData()
-        self.canvas.set_crop_aspect(float(value) if value is not None else None)
+        self.canvas.set_selection_aspect(float(value) if value is not None else None)
+
+    def _selection_changed(self, has_selection: bool) -> None:
+        if not has_selection and self._preview_slider is not None:
+            self._cancel_preview()
+        else:
+            self._update_controls(has_selection)
 
     def _update_controls(self, has_selection: bool) -> None:
-        tool = str(self.tool_combo.currentData())
-        self.crop_button.setEnabled(has_selection and tool == TOOL_CROP)
-        self.blur_button.setEnabled(has_selection and tool != TOOL_CROP)
-        self.mosaic_button.setEnabled(has_selection and tool != TOOL_CROP)
+        previewing = self._preview_slider is not None
+        self.cancel_shortcut.setEnabled(previewing)
+        self.cancel_preview_button.setEnabled(previewing)
+        self.copy_button.setEnabled(not previewing)
+        self.save_button.setEnabled(not previewing)
         self.clear_button.setEnabled(has_selection)
-        self.undo_button.setEnabled(bool(self._undo_stack))
-        self.reset_button.setEnabled(self._image != self._original)
+        self.blur_slider.setEnabled(has_selection)
+        self.mosaic_slider.setEnabled(has_selection)
+        self.blur_button.setEnabled(
+            has_selection and self._preview_slider is not self.mosaic_slider
+        )
+        self.mosaic_button.setEnabled(
+            has_selection and self._preview_slider is not self.blur_slider
+        )
+        self.crop_button.setEnabled(has_selection and not previewing)
+        self.crop_enabled.setEnabled(not self._crop.isEmpty() and not previewing)
+        self.undo_button.setEnabled(bool(self._undo_stack) and not previewing)
+        self.reset_button.setEnabled(
+            not previewing and (
+                not self._crop.isEmpty() or self._image.cacheKey() != self._original.cacheKey()
+            )
+        )
 
-    def _remember_image(self) -> None:
-        self._undo_stack.append(QImage(self._image))
-        del self._undo_stack[:-10]
+    def _preview_effect(self, slider: QSlider) -> None:
+        if not slider.isEnabled():
+            return
+        self._preview_slider = slider
+        self._update_controls(True)
+        self.status.setText(self._tr("preview_pending"))
+        # Coalesce rapid changes without waiting for the drag to end.
+        if not self._preview_timer.isActive():
+            self._preview_timer.start()
 
-    def _set_edited_image(self, image: QImage) -> None:
-        self._image = QImage(image)
-        self.canvas.set_image(self._image)
+    def _render_preview(self) -> None:
+        slider = self._preview_slider
+        if slider is None:
+            return
+        effect = self._gaussian_blur if slider is self.blur_slider else self._mosaic
+        result = self._effect_image(effect, slider.value(), preview=True)
+        if result is None:
+            self._cancel_preview()
+            return
+        self.canvas.previewing = True
+        self.canvas.set_image(result, clear_selection=False)
+        self._refresh_output(result)
+
+    def _commit_preview(self) -> None:
+        if self._preview_slider is self.blur_slider:
+            self._apply_blur()
+        elif self._preview_slider is self.mosaic_slider:
+            self._apply_mosaic()
+
+    def _stop_preview(self) -> None:
+        self._preview_timer.stop()
+        self._preview_slider = None
+        self.canvas.previewing = False
+
+    def _cancel_preview(self) -> None:
+        self._stop_preview()
+        self.canvas.set_image(self._image, clear_selection=False)
         self._refresh_output()
-        self._update_controls(False)
+        self._update_controls(not self.canvas.selection_path().isEmpty())
+        self.status.clear()
+
+    def _remember_edit(self, *, crop_enabled: bool | None = None) -> None:
+        if crop_enabled is None:
+            crop_enabled = self.crop_enabled.isChecked()
+        self._undo_stack.append(EditSnapshot(
+            self._image, self._crop, crop_enabled,
+            self.canvas.selection_outline(),
+            self.tool_combo.currentIndex(), self.aspect_combo.currentIndex(),
+        ))
+        del self._undo_stack[:-10]
+        self.undo_button.setEnabled(True)
+
+    def _set_edited_image(self, image: QImage, *, keep_selection: bool = False) -> None:
+        self._image = QImage(image)
+        self.canvas.set_image(self._image, clear_selection=not keep_selection)
+        self._refresh_output()
+        self._update_controls(keep_selection)
 
     def _selection_bounds(self) -> QRect:
         return self.canvas.selection_path().boundingRect().toAlignedRect().intersected(
@@ -412,9 +557,20 @@ class ImageEditorWindow(QMainWindow):
         bounds = self._selection_bounds()
         if bounds.width() < 2 or bounds.height() < 2:
             return
-        self._remember_image()
-        self._set_edited_image(self._image.copy(bounds))
+        if self.crop_enabled.isChecked() and self._crop == bounds:
+            return
+        self._remember_edit()
+        self._crop = bounds
+        self.crop_enabled.setChecked(True)
+        self._update_controls(True)
+        self._refresh_output()
         self.status.setText(self._tr("crop_applied"))
+
+    def _toggle_crop(self, enabled: bool) -> None:
+        # clicked is emitted after the checkbox has changed.
+        self._remember_edit(crop_enabled=not enabled)
+        self._refresh_output()
+        self.status.clear()
 
     def _apply_blur(self) -> None:
         self._apply_effect(self._gaussian_blur, self.blur_slider.value())
@@ -427,19 +583,36 @@ class ImageEditorWindow(QMainWindow):
     def _apply_effect(
         self, effect: Callable[[QImage, int], QImage], amount: int
     ) -> None:
+        self._stop_preview()
+        result = self._effect_image(effect, amount)
+        if result is not None:
+            self._remember_edit()
+            self._set_edited_image(result, keep_selection=True)
+
+    def _effect_image(
+        self, effect: Callable[[QImage, int], QImage], amount: int, *, preview: bool = False
+    ) -> QImage | None:
         path = self.canvas.selection_path()
         bounds = self._selection_bounds()
         if path.isEmpty() or bounds.width() < 2 or bounds.height() < 2:
-            return
-        self._remember_image()
+            return None
         source = self._image.copy(bounds)
+        long_edge = max(bounds.width(), bounds.height())
+        if preview and effect is self._gaussian_blur and long_edge > 900:
+            # Limit the six blur passes while dragging. Apply uses the full selection.
+            source = source.scaled(
+                900, 900, Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            amount = max(1, round(amount * 900 / long_edge))
         processed = effect(source, amount)
         result = QImage(self._image)
         painter = QPainter(result)
         painter.setClipPath(path)
-        painter.drawImage(bounds.topLeft(), processed)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.drawImage(bounds, processed)
         painter.end()
-        self._set_edited_image(result)
+        return result
 
     @staticmethod
     def _gaussian_blur(image: QImage, radius: int) -> QImage:
@@ -507,22 +680,42 @@ class ImageEditorWindow(QMainWindow):
     def _undo(self) -> None:
         if not self._undo_stack:
             return
-        self._set_edited_image(self._undo_stack.pop())
+        state = self._undo_stack.pop()
+        self._crop = state.crop
+        self.crop_enabled.setChecked(state.crop_enabled)
+        self._set_edited_image(state.image)
+        if not state.selection.isEmpty():
+            # Restoring history should not overwrite the last user-selected tool.
+            with QSignalBlocker(self.tool_combo):
+                self.tool_combo.setCurrentIndex(state.tool_index)
+            self._tool_changed()
+            self.aspect_combo.setCurrentIndex(state.aspect_index)
+            self.canvas.restore_selection(state.selection)
         self.status.setText(self._tr("undone"))
 
     def _reset(self) -> None:
-        if self._image == self._original:
-            return
-        self._remember_image()
+        self._remember_edit()
+        self._crop = QRect()
+        self.crop_enabled.setChecked(False)
         self._set_edited_image(QImage(self._original))
         self.status.setText(self._tr("reset_done"))
 
-    def _refresh_output(self) -> None:
-        self._output_image = self._output_renderer(self._image, self.source_path)
+    def _refresh_output(self, image: QImage | None = None) -> None:
+        crop = self._crop if self.crop_enabled.isChecked() else QRect()
+        self.canvas.output_crop = crop
+        self.canvas.update()
+        if image is None:
+            image = self._image
+        if not crop.isEmpty():
+            image = image.copy(crop)
+        self._output_image = self._output_renderer(image, self.source_path)
         self._fit_output_preview()
 
     def refresh_output(self) -> None:
-        self._refresh_output()
+        if self._preview_slider is not None:
+            self._render_preview()
+        else:
+            self._refresh_output()
 
     def _fit_output_preview(self) -> None:
         if self._output_image.isNull():
@@ -583,5 +776,6 @@ class ImageEditorWindow(QMainWindow):
         self.status.setText(self._tr("saved", path=path))
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._preview_timer.stop()
         self.closed.emit()
         super().closeEvent(event)
