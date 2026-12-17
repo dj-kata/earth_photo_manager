@@ -18,6 +18,7 @@ from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QImage, QImageReader, QTransform
 
 from src.app_paths import THUMBNAIL_DIR_NAME, data_dir, thumbnail_dir
+from src.settings import THUMBNAIL_SIZES
 
 CACHE_DIR_NAME = THUMBNAIL_DIR_NAME
 JPEG_THUMBNAIL_MAX_SCAN_BYTES = 1024 * 1024
@@ -403,6 +404,15 @@ def _save_image_thumbnail(
     profile_prefix: str = "image",
 ) -> bool:
     if image.isNull():
+        return False
+
+    # Camera EXIF previews are often only 160 × 120. QIcon does not enlarge
+    # them, so try a higher-resolution source for the larger presets.
+    if (
+        target_size.width() > THUMBNAIL_SIZES["small"][0]
+        and image.width() < target_size.width()
+        and image.height() < target_size.height()
+    ):
         return False
 
     if (

@@ -9,6 +9,11 @@ from src.photo_order import PhotoOrder
 from src.app_paths import settings_path, tag_database_path
 
 
+THUMBNAIL_SIZES = {
+    "small": (160, 120),
+    "medium": (240, 180),
+    "large": (320, 240),
+}
 THUMBNAIL_GENERATION_VISIBLE = "visible"
 THUMBNAIL_GENERATION_FOLDER = "folder"
 THUMBNAIL_GENERATION_MODES = {
@@ -252,6 +257,15 @@ class AppSettings:
 
     def set_photo_order(self, order: PhotoOrder) -> None:
         self._settings.setValue("photo_order", order.value)
+
+    def thumbnail_size(self) -> str:
+        value = self._settings.value("thumbnail_size", "small", str)
+        return value if value in THUMBNAIL_SIZES else "small"
+
+    def set_thumbnail_size(self, size: str) -> None:
+        self._settings.setValue(
+            "thumbnail_size", size if size in THUMBNAIL_SIZES else "small"
+        )
 
     def thumbnail_generation_mode(self) -> str:
         value = self._settings.value(
