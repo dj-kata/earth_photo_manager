@@ -4705,6 +4705,13 @@ class MainWindow(QMainWindow):
         self._open_raw_development_for_image(image)
 
     def _open_raw_development_for_image(self, image: ImageFile) -> None:
+        for existing in self.raw_development_windows:
+            if existing.source_image_path == image.path:
+                if existing.isMinimized():
+                    existing.showNormal()
+                existing.raise_()
+                existing.activateWindow()
+                return
         raw_path = find_raw_file_for_image(image.path, image.root)
         if raw_path is None:
             QMessageBox.warning(
@@ -4734,13 +4741,19 @@ class MainWindow(QMainWindow):
             if saved_settings is not None
             else None,
             language=self.language,
+            save_settings=self.tag_store.set_raw_development_settings,
         )
         window.developed.connect(self._on_raw_developed)
-        window.settings_save_requested.connect(self._save_raw_development_settings)
-        window.destroyed.connect(
-            lambda _obj=None, target=window: self._forget_raw_development_window(target)
+        window.settings_saved.connect(self._on_raw_settings_saved)
+        window.closed.connect(
+            lambda target=window: self._forget_raw_development_window(target)
         )
         self.raw_development_windows.append(window)
+        screen = self.screen()
+        if screen is not None:
+            available = screen.availableGeometry().adjusted(16, 16, -16, -48)
+            window.resize(window.size().boundedTo(available.size()))
+            window.move(available.center() - window.rect().center())
         window.show()
         window.raise_()
 
@@ -4750,23 +4763,7 @@ class MainWindow(QMainWindow):
         except ValueError:
             pass
 
-    def _save_raw_development_settings(self, payload: object) -> None:
-        if not isinstance(payload, dict):
-            return
-        raw_path = payload.get("raw_path")
-        source_image_path = payload.get("source_image_path")
-        settings = payload.get("settings")
-        if (
-            not isinstance(raw_path, Path)
-            or not isinstance(source_image_path, Path)
-            or not isinstance(settings, dict)
-        ):
-            return
-        self.tag_store.set_raw_development_settings(
-            raw_path,
-            source_image_path,
-            settings,
-        )
+    def _on_raw_settings_saved(self, source_image_path: Path) -> None:
         self.raw_development_raw_paths_by_source = None
         self.raw_developed_filter_cache.pop(str(source_image_path), None)
         if self.raw_developed_filter_checkbox.isChecked():
@@ -4774,14 +4771,20 @@ class MainWindow(QMainWindow):
         self.status.setText(self._tr("raw_development_settings_saved"))
 
     def _on_raw_developed(self, path: Path) -> None:
+        image = next((image for image in self.images if image.path == path), None)
+        if image is None:
+            if path.parent == self.current_folder:
+                self.load_folder_images(self.current_folder, preserve_view_state=True)
+            return
+
         self.thumbnail_icon_cache.clear()
         self._invalidate_thumbnail(path)
-        image = next((image for image in self.images if image.path == path), None)
-        if image is not None:
+        self._refresh_image_item_icon(image)
+        if self._current_image() == image:
             self.preview.set_image(image.path)
             if self.preview_window is not None:
                 self.preview_window.set_image(image.path)
-            self._refresh_image_item_icon(image)
+            self._show_info(image.path, image.root)
 
     def _move_current_file(self, offset: int) -> None:
         if self.file_list.count() == 0 or offset == 0:
@@ -6181,6 +6184,11 @@ class MainWindow(QMainWindow):
         if self.bulk_tag_dialog is not None:
             event.ignore()
             return
+        # Development windows can still save settings or veto shutdown.
+        for window in list(self.raw_development_windows):
+            if not window.close():
+                event.ignore()
+                return
         self.thumbnail_closing = True
         self.bulk_tag_executor.shutdown(wait=False, cancel_futures=True)
         self._save_window_layout()
