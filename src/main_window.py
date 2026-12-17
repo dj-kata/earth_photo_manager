@@ -84,6 +84,7 @@ from src.models import (
     find_raw_file_for_image,
 )
 from src.image_metadata import read_image_metadata
+from src.image_editor_window import ImageEditorWindow
 from src.preview_window import ImagePreviewLabel, PreviewWindow
 from src.photo_editorial_model import MIN_EDITORIAL_PHOTOS
 from src.photo_editorial_window import PhotoEditorialWindow
@@ -210,6 +211,45 @@ TRANSLATIONS = {
         "copy_tweet_text": "Copy Tweet Text",
         "open_tweet": "Open Tweet Composer",
         "develop_raw": "Develop RAW",
+        "edit_image": "Edit Image...",
+        "image_editor_window_title": "Image Editor - {name}",
+        "image_editor_load_failed": "Could not load image: {error}",
+        "image_editor_selection": "Selection / Crop",
+        "image_editor_tool": "Tool",
+        "image_editor_tool_crop": "Crop",
+        "image_editor_tool_rectangle": "Rectangle",
+        "image_editor_tool_ellipse": "Ellipse",
+        "image_editor_tool_freehand": "Freehand loop",
+        "image_editor_aspect": "Crop aspect",
+        "image_editor_aspect_free": "Free",
+        "image_editor_apply_crop": "Apply Crop",
+        "image_editor_clear_selection": "Clear Selection",
+        "image_editor_effects": "Selection Effect",
+        "image_editor_blur_strength": "Gaussian blur",
+        "image_editor_apply_blur": "Apply Blur",
+        "image_editor_mosaic_size": "Mosaic block",
+        "image_editor_apply_mosaic": "Apply Mosaic",
+        "image_editor_undo": "Undo",
+        "image_editor_reset": "Reset",
+        "image_editor_output_preview": "Output Preview",
+        "image_editor_output_help": (
+            "Copy settings (resize, date and watermarks) are applied here."
+        ),
+        "image_editor_copy": "Copy Output",
+        "image_editor_save_as": "Save As...",
+        "image_editor_crop_applied": "Crop applied.",
+        "image_editor_blur_applied": "Gaussian blur applied to the selection.",
+        "image_editor_mosaic_applied": "Mosaic applied to the selection.",
+        "image_editor_undone": "Undid the last edit.",
+        "image_editor_reset_done": "Reset to the source image.",
+        "image_editor_preview_unavailable": "Preview unavailable",
+        "image_editor_copied": "Copied the edited output.",
+        "image_editor_save_title": "Save Edited Image",
+        "image_editor_image_filter": "JPEG (*.jpg *.jpeg);;PNG (*.png);;TIFF (*.tif *.tiff)",
+        "image_editor_save_failed_title": "Save Failed",
+        "image_editor_save_failed": "Could not save the image: {error}",
+        "image_editor_save_separate_file": "Choose a different file from the source image.",
+        "image_editor_saved": "Saved: {path}",
         "photo_editorial_create": "Create Article Image...",
         "photo_editorial_selection_title": "Select photos",
         "photo_editorial_selection_message": (
@@ -523,6 +563,43 @@ TRANSLATIONS = {
         "copy_tweet_text": "ツイート用文字列をコピー",
         "open_tweet": "ツイート画面を開く",
         "develop_raw": "RAW現像",
+        "edit_image": "画像を編集...",
+        "image_editor_window_title": "画像編集 - {name}",
+        "image_editor_load_failed": "画像を読み込めません: {error}",
+        "image_editor_selection": "範囲選択・トリミング",
+        "image_editor_tool": "ツール",
+        "image_editor_tool_crop": "トリミング",
+        "image_editor_tool_rectangle": "矩形選択",
+        "image_editor_tool_ellipse": "楕円選択",
+        "image_editor_tool_freehand": "自由な輪で選択",
+        "image_editor_aspect": "縦横比",
+        "image_editor_aspect_free": "自由",
+        "image_editor_apply_crop": "トリミングを適用",
+        "image_editor_clear_selection": "選択を解除",
+        "image_editor_effects": "選択範囲の加工",
+        "image_editor_blur_strength": "ガウスぼかし",
+        "image_editor_apply_blur": "ぼかしを適用",
+        "image_editor_mosaic_size": "モザイクの大きさ",
+        "image_editor_apply_mosaic": "モザイクを適用",
+        "image_editor_undo": "元に戻す",
+        "image_editor_reset": "リセット",
+        "image_editor_output_preview": "出力後画像のプレビュー",
+        "image_editor_output_help": "コピー設定のリサイズ・日付・ウォーターマークを反映しています。",
+        "image_editor_copy": "出力画像をコピー",
+        "image_editor_save_as": "別名で保存...",
+        "image_editor_crop_applied": "トリミングを適用しました。",
+        "image_editor_blur_applied": "選択範囲にガウスぼかしを適用しました。",
+        "image_editor_mosaic_applied": "選択範囲にモザイクを適用しました。",
+        "image_editor_undone": "直前の編集を元に戻しました。",
+        "image_editor_reset_done": "元画像の状態に戻しました。",
+        "image_editor_preview_unavailable": "プレビューできません",
+        "image_editor_copied": "編集後の出力画像をコピーしました。",
+        "image_editor_save_title": "編集後画像を保存",
+        "image_editor_image_filter": "JPEG (*.jpg *.jpeg);;PNG (*.png);;TIFF (*.tif *.tiff)",
+        "image_editor_save_failed_title": "保存に失敗しました",
+        "image_editor_save_failed": "画像を保存できません: {error}",
+        "image_editor_save_separate_file": "元画像とは別のファイルを指定してください。",
+        "image_editor_saved": "保存しました: {path}",
         "photo_editorial_create": "記事画像を作成...",
         "photo_editorial_selection_title": "写真を選択",
         "photo_editorial_selection_message": (
@@ -2147,6 +2224,7 @@ class MainWindow(QMainWindow):
         self.preview_window: PreviewWindow | None = None
         self.slideshow_window: SlideshowWindow | None = None
         self.photo_editorial_window: PhotoEditorialWindow | None = None
+        self.image_editor_windows: dict[Path, ImageEditorWindow] = {}
         self.raw_development_windows: list[RawDevelopmentWindow] = []
         self.placeholder_icon = QIcon(self._make_placeholder_thumbnail())
         self.folder_label = QLabel()
@@ -2165,6 +2243,8 @@ class MainWindow(QMainWindow):
         self.remove_folder_button = QPushButton()
         self.copy_image_button = QPushButton()
         self.copy_image_button.clicked.connect(self._copy_current_image_to_clipboard)
+        self.image_edit_button = QPushButton()
+        self.image_edit_button.clicked.connect(self._open_image_editor_for_current_image)
         self.copy_tweet_text_button = QPushButton()
         self.copy_tweet_text_button.clicked.connect(self._copy_tweet_text_to_clipboard)
         self.open_tweet_button = QPushButton()
@@ -2407,6 +2487,7 @@ class MainWindow(QMainWindow):
         copy_row = QHBoxLayout()
         copy_row.addStretch(1)
         copy_row.addWidget(self.copy_image_button)
+        copy_row.addWidget(self.image_edit_button)
         copy_row.addWidget(self.copy_tweet_text_button)
         copy_row.addWidget(self.open_tweet_button)
         copy_row.addWidget(self.raw_develop_button)
@@ -2503,6 +2584,11 @@ class MainWindow(QMainWindow):
 
     def _build_menu_bar(self) -> None:
         self.file_menu = self.menuBar().addMenu("")
+        self.image_edit_action = QAction(self)
+        self.image_edit_action.triggered.connect(
+            lambda _checked=False: self._open_image_editor_for_current_image()
+        )
+        self.file_menu.addAction(self.image_edit_action)
         self.photo_editorial_action = QAction(self)
         self.photo_editorial_action.triggered.connect(
             lambda _checked=False: self.open_photo_editorial()
@@ -2618,6 +2704,8 @@ class MainWindow(QMainWindow):
                 photo_editorial_font_size
             )
         self.settings.set_copy_behavior(dialog.copy_behavior_settings())
+        for image_editor_window in self.image_editor_windows.values():
+            image_editor_window.refresh_output()
         self.settings.set_tweet_text_settings(dialog.tweet_text_settings())
         if dialog.photo_order() != self.settings.photo_order():
             self.settings.set_photo_order(dialog.photo_order())
@@ -2671,6 +2759,7 @@ class MainWindow(QMainWindow):
         self.help_menu.setTitle(self._tr("help"))
         self.settings_action.setText(self._tr("settings"))
         self.photo_editorial_action.setText(self._tr("photo_editorial_create"))
+        self.image_edit_action.setText(self._tr("edit_image"))
         self.exit_action.setText(self._tr("exit"))
         self.japanese_action.setText(self._tr("japanese"))
         self.english_action.setText(self._tr("english"))
@@ -2679,6 +2768,7 @@ class MainWindow(QMainWindow):
         self.about_action.setText(self._tr("about"))
         self.folder_label.setText(self._tr("folders"))
         self.copy_image_button.setText(self._tr("copy_image"))
+        self.image_edit_button.setText(self._tr("edit_image"))
         self.copy_tweet_text_button.setText(self._tr("copy_tweet_text"))
         self.open_tweet_button.setText(self._tr("open_tweet"))
         self.raw_develop_button.setText(self._tr("develop_raw"))
@@ -2903,6 +2993,12 @@ class MainWindow(QMainWindow):
             copy_action.triggered.connect(
                 lambda _checked=False, image=copy_image: self._copy_image_to_clipboard(
                     image
+                )
+            )
+            edit_action = menu.addAction(self._tr("edit_image"))
+            edit_action.triggered.connect(
+                lambda _checked=False, image=copy_image: (
+                    self._open_image_editor_for_image(image)
                 )
             )
             raw_develop_action = menu.addAction(self._tr("develop_raw"))
@@ -4499,6 +4595,99 @@ class MainWindow(QMainWindow):
     def _on_slideshow_window_closed(self) -> None:
         self.slideshow_window = None
 
+    def _open_image_editor_for_current_image(self) -> None:
+        image = self._current_image()
+        if image is not None:
+            self._open_image_editor_for_image(image)
+
+    def _open_image_editor_for_image(self, image: ImageFile) -> None:
+        existing = self.image_editor_windows.get(image.path)
+        if existing is not None:
+            existing.show()
+            existing.raise_()
+            existing.activateWindow()
+            return
+
+        text_keys = (
+            "window_title",
+            "load_failed",
+            "selection",
+            "tool",
+            "tool_crop",
+            "tool_rectangle",
+            "tool_ellipse",
+            "tool_freehand",
+            "aspect",
+            "aspect_free",
+            "apply_crop",
+            "clear_selection",
+            "effects",
+            "blur_strength",
+            "apply_blur",
+            "mosaic_size",
+            "apply_mosaic",
+            "undo",
+            "reset",
+            "output_preview",
+            "output_help",
+            "copy",
+            "save_as",
+            "crop_applied",
+            "blur_applied",
+            "mosaic_applied",
+            "undone",
+            "reset_done",
+            "preview_unavailable",
+            "copied",
+            "save_title",
+            "image_filter",
+            "save_failed_title",
+            "save_failed",
+            "save_separate_file",
+            "saved",
+        )
+        texts = {key: self._tr(f"image_editor_{key}") for key in text_keys}
+        try:
+            window = ImageEditorWindow(
+                image.path,
+                texts,
+                lambda edited, path: self._apply_copy_behavior_to_image(
+                    edited,
+                    self.settings.copy_behavior(),
+                    path,
+                ),
+            )
+        except ValueError as exc:
+            QMessageBox.warning(self, self._tr("edit_image"), str(exc))
+            return
+        self.image_editor_windows[image.path] = window
+        window.closed.connect(
+            lambda path=image.path, target=window: self._forget_image_editor(
+                path, target
+            )
+        )
+        window.copied.connect(lambda target=image: self._on_edited_image_copied(target))
+        window.saved.connect(self._on_edited_image_saved)
+        window.show()
+        window.raise_()
+
+    def _forget_image_editor(
+        self, path: Path, window: ImageEditorWindow
+    ) -> None:
+        if self.image_editor_windows.get(path) is window:
+            self.image_editor_windows.pop(path, None)
+
+    def _on_edited_image_copied(self, image: ImageFile) -> None:
+        copy_behavior = self.settings.copy_behavior()
+        self._add_copy_auto_tags(image, copy_behavior.auto_tag_ids or [])
+        if copy_behavior.mark_posted_on_copy:
+            self._set_status_for_target_images(posted=True, images=[image])
+        self.status.setText(self._tr("image_editor_copied"))
+
+    def _on_edited_image_saved(self, path: Path) -> None:
+        if self.current_folder is not None and path.parent == self.current_folder:
+            self.load_folder_images(self.current_folder, preserve_view_state=True)
+
     def _open_raw_development_for_current_image(self) -> None:
         image = self._current_image()
         if image is None:
@@ -4972,6 +5161,8 @@ class MainWindow(QMainWindow):
         image = self._current_image()
         enabled = image is not None
         self.copy_image_button.setEnabled(enabled)
+        self.image_edit_button.setEnabled(enabled)
+        self.image_edit_action.setEnabled(enabled)
         self.copy_tweet_text_button.setEnabled(enabled)
         self.open_tweet_button.setEnabled(enabled)
         self.raw_develop_button.setEnabled(
@@ -5997,4 +6188,8 @@ class MainWindow(QMainWindow):
             photo_editorial_window = self.photo_editorial_window
             self.photo_editorial_window = None
             photo_editorial_window.close()
+        image_editor_windows = list(self.image_editor_windows.values())
+        self.image_editor_windows.clear()
+        for image_editor_window in image_editor_windows:
+            image_editor_window.close()
         super().closeEvent(event)
