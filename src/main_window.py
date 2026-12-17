@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait
 from datetime import datetime
 import math
 import os
 from stat import S_ISREG
 from pathlib import Path
+from threading import Event
 from typing import Callable
 
 from PySide6.QtCore import (
@@ -131,6 +132,7 @@ from src.tag_store import (
     append_image_tags_to_database,
 )
 from src.thumbnail_cache import ThumbnailCache, load_thumbnail_for_display
+from src.thumbnail_storage import CUSTOM_CACHE_FOLDER, relocate_thumbnail_cache
 
 
 def _thumbnail_worker_count() -> int:
@@ -469,6 +471,21 @@ TRANSLATIONS = {
         "confirm_file_delete": "Show confirmation dialog",
         "delete_raw_files_with_images": "Delete matching RAW files too",
         "copy_behavior_settings": "Image Copy Behavior",
+        "thumbnail_cache_dir": "Thumbnail cache",
+        "thumbnail_cache_choose": "Select a parent folder for the thumbnail cache",
+        "thumbnail_cache_default": "Use default",
+        "thumbnail_cache_hint": (
+            "A dedicated {name} folder will be used under the folder you select."
+        ),
+        "thumbnail_cache_move": "Move existing thumbnails and remove the old copies",
+        "thumbnail_cache_progress": "Changing the thumbnail cache folder…",
+        "thumbnail_cache_finalizing": "Verifying and removing the old copies…",
+        "thumbnail_cache_cancel": "Cancel",
+        "thumbnail_cache_overlap": "Select a folder outside the current cache folder.",
+        "thumbnail_cache_error": "The cache folder was not changed. {error}",
+        "thumbnail_cache_left": (
+            "Switched to the new folder. {count} old cache file(s) could not be removed."
+        ),
         "thumbnail_size": "Thumbnail size",
         "thumbnail_size_small": "Small",
         "thumbnail_size_medium": "Medium",
@@ -826,6 +843,19 @@ TRANSLATIONS = {
         "confirm_file_delete": "確認ダイアログを表示する",
         "delete_raw_files_with_images": "対応するRAWファイルも削除する",
         "copy_behavior_settings": "画像コピー時の動作",
+        "thumbnail_cache_dir": "キャッシュ保存先",
+        "thumbnail_cache_choose": "サムネイルキャッシュの保存先の親フォルダーを選択",
+        "thumbnail_cache_default": "既定に戻す",
+        "thumbnail_cache_hint": "選択したフォルダー内の「{name}」を専用の保存先として使います。",
+        "thumbnail_cache_move": "既存のキャッシュを移行する（移行後に元のキャッシュを削除）",
+        "thumbnail_cache_progress": "サムネイルキャッシュの保存先を変更しています…",
+        "thumbnail_cache_finalizing": "コピーを確認し、元のキャッシュを削除しています…",
+        "thumbnail_cache_cancel": "キャンセル",
+        "thumbnail_cache_overlap": "現在の保存先と親子関係にないフォルダーを選んでください。",
+        "thumbnail_cache_error": "キャッシュの保存先を変更できませんでした。{error}",
+        "thumbnail_cache_left": (
+            "保存先を変更しましたが、元のキャッシュを {count} 件削除できませんでした。"
+        ),
         "thumbnail_size": "サムネイルサイズ",
         "thumbnail_size_small": "小",
         "thumbnail_size_medium": "中",
@@ -1058,6 +1088,7 @@ class SettingsDialog(QDialog):
         parent: QWidget | None = None,
         *,
         thumbnail_size: str = "small",
+        thumbnail_cache_dir: Path | None = None,
     ) -> None:
         super().__init__(parent)
         self.language = language
@@ -1094,6 +1125,14 @@ class SettingsDialog(QDialog):
         self.thumbnail_size_combo.setCurrentIndex(
             max(0, self.thumbnail_size_combo.findData(thumbnail_size))
         )
+        self.initial_cache_dir = thumbnail_cache_dir or thumbnail_dir()
+        self.cache_path_edit = QLineEdit(str(self.initial_cache_dir))
+        self.cache_path_edit.setReadOnly(True)
+        self.cache_path_edit.setToolTip(str(self.initial_cache_dir))
+        self.cache_path_edit.setCursorPosition(0)
+        self.move_cache_checkbox = QCheckBox(self._tr("thumbnail_cache_move"))
+        self.move_cache_checkbox.setChecked(True)
+        self.move_cache_checkbox.setEnabled(False)
         self.thumbnail_generation_combo = QComboBox()
         self.thumbnail_generation_combo.addItem(
             self._tr("thumbnail_generation_visible"),
@@ -1485,6 +1524,27 @@ class SettingsDialog(QDialog):
     def photo_order(self) -> PhotoOrder:
         return PhotoOrder(self.photo_order_combo.currentData())
 
+    def thumbnail_cache_dir(self) -> Path:
+        return Path(self.cache_path_edit.text())
+
+    def _choose_thumbnail_cache(self) -> None:
+        selected = QFileDialog.getExistingDirectory(
+            self,
+            self._tr("thumbnail_cache_choose"),
+            str(self.thumbnail_cache_dir().parent),
+        )
+        if selected:
+            directory = Path(selected)
+            if directory != thumbnail_dir() and directory.name != CUSTOM_CACHE_FOLDER:
+                directory = directory / CUSTOM_CACHE_FOLDER
+            self._set_thumbnail_cache_dir(directory)
+
+    def _set_thumbnail_cache_dir(self, path: Path) -> None:
+        self.cache_path_edit.setText(str(path))
+        self.cache_path_edit.setToolTip(str(path))
+        self.cache_path_edit.setCursorPosition(0)
+        self.move_cache_checkbox.setEnabled(path != self.initial_cache_dir)
+
     def thumbnail_size(self) -> str:
         return self.thumbnail_size_combo.currentData()
 
@@ -1594,6 +1654,7 @@ class SettingsDialog(QDialog):
     ) -> tuple[
         str,
         str,
+        Path,
         PhotoOrder,
         tuple[str, ...],
         tuple[str, ...],
@@ -1608,6 +1669,7 @@ class SettingsDialog(QDialog):
         return (
             self.thumbnail_generation_mode(),
             self.thumbnail_size(),
+            self.thumbnail_cache_dir(),
             self.photo_order(),
             tuple(self.related_tag_source_category_ids()),
             tuple(self.folder_list_tag_category_ids()),
@@ -1642,6 +1704,19 @@ class SettingsDialog(QDialog):
         form.addRow(
             self._tr("thumbnail_generation_mode"), self.thumbnail_generation_combo
         )
+        path_row = QHBoxLayout()
+        path_row.addWidget(self.cache_path_edit, 1)
+        browse = QPushButton(self._tr("browse"))
+        browse.clicked.connect(self._choose_thumbnail_cache)
+        path_row.addWidget(browse)
+        reset = QPushButton(self._tr("thumbnail_cache_default"))
+        reset.clicked.connect(lambda: self._set_thumbnail_cache_dir(thumbnail_dir()))
+        path_row.addWidget(reset)
+        form.addRow(self._tr("thumbnail_cache_dir"), path_row)
+        hint = QLabel(self._tr("thumbnail_cache_hint", name=CUSTOM_CACHE_FOLDER))
+        hint.setWordWrap(True)
+        form.addRow("", hint)
+        form.addRow(self.move_cache_checkbox)
         return group
 
     @staticmethod
@@ -2179,6 +2254,43 @@ class BulkTagProgressDialog(QDialog):
         pass
 
 
+class ThumbnailCacheProgressDialog(QDialog):
+    progress = Signal(int, int)
+    completed = Signal()
+
+    def __init__(self, parent: MainWindow) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(parent._tr("thumbnail_cache_dir"))
+        self.setWindowModality(Qt.WindowModality.WindowModal)
+        self.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
+        self.cancel_requested = Event()
+        self.label = QLabel(parent._tr("thumbnail_cache_progress"))
+        self.finishing_text = parent._tr("thumbnail_cache_finalizing")
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 0)
+        self.cancel_button = QPushButton(parent._tr("thumbnail_cache_cancel"))
+        self.cancel_button.clicked.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.label)
+        layout.addWidget(self.bar)
+        layout.addWidget(self.cancel_button, alignment=Qt.AlignmentFlag.AlignRight)
+        self.progress.connect(self._update_progress, Qt.ConnectionType.QueuedConnection)
+        self.completed.connect(self.accept, Qt.ConnectionType.QueuedConnection)
+
+    def _update_progress(self, done: int, total: int) -> None:
+        if done >= total:
+            self.cancel_button.setEnabled(False)
+            self.label.setText(self.finishing_text)
+        self.bar.setRange(0, 2 * total)
+        self.bar.setValue(done)
+
+    def reject(self) -> None:
+        # Escape requests rollback; do not release the main window until it ends.
+        if self.cancel_button.isEnabled():
+            self.cancel_requested.set()
+            self.cancel_button.setEnabled(False)
+
+
 class MainWindow(QMainWindow):
     thumbnail_worker_done = Signal()
     bulk_tag_progress = Signal(int)
@@ -2222,7 +2334,11 @@ class MainWindow(QMainWindow):
         self.current_folder: Path | None = None
         self.restore_selected_image_path = self.settings.selected_image_path()
         self.thumbnail_size = self.settings.thumbnail_size()
-        self.thumbnail_cache = ThumbnailCache(QSize(*THUMBNAIL_SIZES[self.thumbnail_size]))
+        self.thumbnail_cache = ThumbnailCache(
+            QSize(*THUMBNAIL_SIZES[self.thumbnail_size]),
+            self.settings.thumbnail_cache_dir(),
+        )
+        self.thumbnail_cache_changing = False
         # The background queue is FIFO; viewport priority is replaced on scroll.
         self.thumbnail_queue: OrderedDict[Path, None] = OrderedDict()
         self.thumbnail_priority_queue: OrderedDict[Path, None] = OrderedDict()
@@ -2723,11 +2839,20 @@ class MainWindow(QMainWindow):
             self.language,
             self,
             thumbnail_size=self.thumbnail_size,
+            thumbnail_cache_dir=self.thumbnail_cache.cache_dir,
         )
-        if dialog.exec() != QDialog.DialogCode.Accepted:
+        while dialog.exec() == QDialog.DialogCode.Accepted:
+            directory = dialog.thumbnail_cache_dir()
+            cache_changed = directory != self.thumbnail_cache.cache_dir
+            if not cache_changed or self._change_thumbnail_cache(
+                directory, dialog.move_cache_checkbox.isChecked()
+            ):
+                break
+        else:
             return
         self._apply_thumbnail_settings(
-            dialog.thumbnail_size(), dialog.thumbnail_generation_mode()
+            dialog.thumbnail_size(), dialog.thumbnail_generation_mode(),
+            cache_changed=cache_changed,
         )
         self.related_tag_source_category_ids = dialog.related_tag_source_category_ids()
         self.settings.set_related_tag_source_category_ids(
@@ -3533,6 +3658,7 @@ class MainWindow(QMainWindow):
             internal_dirs = {
                 data_dir().resolve(),
                 thumbnail_dir().resolve(),
+                self.thumbnail_cache.cache_dir.resolve(),
             }
             folders = sorted(
                 [
@@ -4142,7 +4268,7 @@ class MainWindow(QMainWindow):
         return visible_items
 
     def _start_next_thumbnail_job(self) -> None:
-        if self.thumbnail_closing:
+        if self.thumbnail_closing or self.thumbnail_cache_changing:
             return
         active = {path for path, _decode in self.thumbnail_futures.values()}
         scrolling = self.thumbnail_scroll_idle_timer.isActive()
@@ -4322,8 +4448,62 @@ class MainWindow(QMainWindow):
         self.file_list.setIconSize(size)
         self.file_list.setGridSize(size + QSize(30, 48))
 
-    def _apply_thumbnail_settings(self, size: str, mode: str) -> None:
-        if size == self.thumbnail_size and mode == self.thumbnail_generation_mode:
+    def _change_thumbnail_cache(self, destination: Path, migrate: bool) -> bool:
+        dialog = ThumbnailCacheProgressDialog(self)
+        source = self.thumbnail_cache.cache_dir
+        active = tuple(self.thumbnail_futures)
+        report = dialog.progress.emit
+        cancelled = dialog.cancel_requested.is_set
+
+        def transfer() -> int:
+            # Use a worker-local QSettings instance, never a GUI-thread object.
+            wait(active)
+            return relocate_thumbnail_cache(
+                source, destination, migrate=migrate,
+                save_location=AppSettings().set_thumbnail_cache_dir,
+                progress=report,
+                cancelled=cancelled,
+            )
+
+        self.thumbnail_cache_changing = True
+        try:
+            future = self.thumbnail_executor.submit(transfer)
+            future.add_done_callback(lambda _: dialog.completed.emit())
+            dialog.exec()
+            remaining = future.result()
+        except CancelledError:
+            return False
+        except (OSError, ValueError, RuntimeError) as exc:
+            error = (
+                self._tr("thumbnail_cache_overlap")
+                if isinstance(exc, ValueError) else str(exc)
+            )
+            QMessageBox.warning(
+                self, self._tr("thumbnail_cache_dir"),
+                self._tr("thumbnail_cache_error", error=error),
+            )
+            return False
+        finally:
+            dialog.deleteLater()
+            self.thumbnail_cache_changing = False
+            self.thumbnail_visible_priority_timer.start(0)
+
+        self.thumbnail_cache.cache_dir = destination
+        if remaining:
+            QMessageBox.warning(
+                self, self._tr("thumbnail_cache_dir"),
+                self._tr("thumbnail_cache_left", count=remaining),
+            )
+        return True
+
+    def _apply_thumbnail_settings(
+        self, size: str, mode: str, *, cache_changed: bool = False
+    ) -> None:
+        if (
+            size == self.thumbnail_size
+            and mode == self.thumbnail_generation_mode
+            and not cache_changed
+        ):
             return
 
         pending = list(self.thumbnail_queue)
@@ -4335,7 +4515,7 @@ class MainWindow(QMainWindow):
         self.thumbnail_generation_mode = mode
         self.settings.set_thumbnail_generation_mode(mode)
         self.thumbnail_failed_paths.clear()
-        if size != self.thumbnail_size:
+        if size != self.thumbnail_size or cache_changed:
             self.thumbnail_size = size
             self.settings.set_thumbnail_size(size)
             for action in self.thumbnail_size_group.actions():
@@ -6256,7 +6436,7 @@ class MainWindow(QMainWindow):
         self._schedule_visible_thumbnail_priority()
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        if self.bulk_tag_dialog is not None:
+        if self.bulk_tag_dialog is not None or self.thumbnail_cache_changing:
             event.ignore()
             return
         # Development windows can still save settings or veto shutdown.

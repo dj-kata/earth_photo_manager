@@ -100,9 +100,9 @@ def _write_thumbnail_profile(
 
 
 class ThumbnailCache:
-    def __init__(self, thumbnail_size: QSize) -> None:
+    def __init__(self, thumbnail_size: QSize, cache_dir: Path | None = None) -> None:
         self.thumbnail_size = thumbnail_size
-        self.cache_dir = thumbnail_dir()
+        self.cache_dir = cache_dir if cache_dir is not None else thumbnail_dir()
 
     def path_for(self, source_path: Path) -> Path | None:
         try:

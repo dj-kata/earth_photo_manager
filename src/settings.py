@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import errno
+import os
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QPoint, QSettings
 
 from src.photo_order import PhotoOrder
-from src.app_paths import settings_path, tag_database_path
+from src.app_paths import settings_path, tag_database_path, thumbnail_dir
 
 
 THUMBNAIL_SIZES = {
@@ -257,6 +259,28 @@ class AppSettings:
 
     def set_photo_order(self, order: PhotoOrder) -> None:
         self._settings.setValue("photo_order", order.value)
+
+    def thumbnail_cache_dir(self) -> Path:
+        value = self._settings.value("thumbnail_cache_dir", "", str)
+        path = Path(value) if value else None
+        return path if path is not None and path.is_absolute() else thumbnail_dir()
+
+    def set_thumbnail_cache_dir(self, path: Path) -> None:
+        # Persist the switch before the migration deletes any old copies.
+        key = "thumbnail_cache_dir"
+        previous = self._settings.value(key)
+        if path == thumbnail_dir():
+            self._settings.remove(key)
+        else:
+            self._settings.setValue(key, str(path))
+        self._settings.sync()
+        if self._settings.status() != QSettings.Status.NoError:
+            if previous is None:
+                self._settings.remove(key)
+            else:
+                self._settings.setValue(key, previous)
+            self._settings.sync()
+            raise OSError(errno.EACCES, os.strerror(errno.EACCES), self._settings.fileName())
 
     def thumbnail_size(self) -> str:
         value = self._settings.value("thumbnail_size", "small", str)
