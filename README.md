@@ -21,7 +21,7 @@ make
 
 ### Linux / macOS の実験的な CI
 
-[Desktop CI](https://github.com/dj-kata/earth_photo_manager/actions/workflows/desktop-ci.yml) は Ubuntu 24.04 x64 と macOS 15 (Apple Silicon) で、ロックされた依存関係のインストール、テスト、ソース版と cx_Freeze ビルドの起動・終了を確認します。いずれも画面を表示しない自動テストです。
+[Desktop CI](https://github.com/dj-kata/earth_photo_manager/actions/workflows/desktop-ci.yml) は Ubuntu 22.04 x64 と macOS 15 (Apple Silicon) で、ロックされた依存関係のインストール、テスト、ソース版と cx_Freeze ビルドの起動・終了を確認します。いずれも画面を表示しない自動テストです。
 
 成功した実行の Artifacts から試験ビルドを取得できます。正式な配布・サポート対象は引き続き Windows です。試験ビルドでは自動更新を使わず、別フォルダに展開して試してください。macOS の試験ビルドは公証済みの .app ではありません。Finder からの初回起動や OS のアクセス権限は CI の確認対象外です。
 
