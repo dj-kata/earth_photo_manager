@@ -1,4 +1,4 @@
-name: Desktop CI (Linux and macOS)
+name: Desktop CI (Windows, Linux and macOS)
 
 on:
   push:
@@ -20,9 +20,15 @@ jobs:
           - runner: ubuntu-22.04
             platform: linux-x64
             machine: x86_64
+            archive: earth_photo_manager-linux-x64.tar.gz
           - runner: macos-15
             platform: macos-arm64
             machine: arm64
+            archive: earth_photo_manager-macos-arm64.tar.gz
+          - runner: windows-2025
+            platform: windows-x64
+            machine: amd64
+            archive: earth_photo_manager.zip
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     env:
@@ -47,8 +53,9 @@ jobs:
       - name: Check architecture and RAW decoder imports
         env:
           EXPECTED_MACHINE: ${{ matrix.machine }}
+        shell: bash
         run: |
-          uv run --locked python -c 'import os, platform; assert platform.machine() == os.environ["EXPECTED_MACHINE"], platform.machine(); import rawpy; print("LibRaw:", rawpy.libraw_version)'
+          uv run --locked python -c 'import os, platform, struct; assert platform.machine().lower() == os.environ["EXPECTED_MACHINE"], platform.machine(); assert struct.calcsize("P") == 8; import rawpy; print("LibRaw:", rawpy.libraw_version)'
 
       - name: Run tests
         run: uv run --locked python -m unittest discover -s tests -v
@@ -60,18 +67,47 @@ jobs:
         run: uv run --locked python setup.py build_exe
 
       - name: Open and close a copy of the frozen app
+        if: runner.os != 'Windows'
         run: |
           mkdir "${RUNNER_TEMP}/earth-smoke"
           cp -a earth_photo_manager "${RUNNER_TEMP}/earth-smoke/"
           cd "${RUNNER_TEMP}/earth-smoke"
           ./earth_photo_manager/earth_photo_manager --smoke-test
 
-      - name: Archive the experimental build
-        run: tar -czf "earth_photo_manager-${{ matrix.platform }}.tar.gz" earth_photo_manager
+      - name: Archive the Linux or macOS build
+        if: runner.os != 'Windows'
+        run: tar -czf "${{ matrix.archive }}" earth_photo_manager
+
+      - name: Create the Windows distribution ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # Match the Windows Makefile's output name and top-level folder.
+          Remove-Item -Path 'earth_photo_manager/lib/PySide6/Qt6WebEngine*.dll' -Force -ErrorAction SilentlyContinue
+          uv run --locked python -m zipfile -c '${{ matrix.archive }}' earth_photo_manager
+
+      - name: Open and close the Windows app from the distribution ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: windows
+        run: |
+          $smoke = Join-Path $env:RUNNER_TEMP 'earth-smoke'
+          Expand-Archive -LiteralPath '${{ matrix.archive }}' -DestinationPath $smoke
+          $app = Join-Path $smoke 'earth_photo_manager'
+          $exe = Join-Path $app 'earth_photo_manager.exe'
+          $process = Start-Process -FilePath $exe -WorkingDirectory $app -ArgumentList '--smoke-test' -PassThru
+          if (-not $process.WaitForExit(30000)) {
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            throw 'Windows smoke test did not finish in 30 seconds.'
+          }
+          if ($process.ExitCode -ne 0) {
+            throw "Windows smoke test exited with $($process.ExitCode)."
+          }
 
       - uses: actions/upload-artifact@v7
         with:
-          path: earth_photo_manager-${{ matrix.platform }}.tar.gz
+          path: ${{ matrix.archive }}
           archive: false
           if-no-files-found: error
           retention-days: 7
