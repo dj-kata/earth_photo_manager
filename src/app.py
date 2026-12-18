@@ -29,6 +29,7 @@ def main() -> int:
         print("LibRaw:", rawpy.libraw_version)
         # Let Qt enter the event loop, then close the actual main window.
         QTimer.singleShot(0, window.close)
-    else:
+    elif sys.platform == "win32":
+        # The public updater only serves the Windows release asset.
         start_auto_update_check(window)
     return app.exec()
