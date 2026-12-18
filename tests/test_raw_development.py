@@ -50,7 +50,10 @@ class RawDevelopmentTests(unittest.TestCase):
                 adjusted = window.apply_adjustments(ramp)
                 self.assertTrue(np.all(np.diff(adjusted, axis=1) >= 0))
             update.assert_not_called()
-            QTest.qWait(100)
+            self.assertTrue(window._render_timer.isActive())
+            # Deliver the single-shot timeout without relying on wall-clock timing.
+            window._render_timer.stop()
+            window._render_timer.timeout.emit()
             update.assert_called_once()
         np.testing.assert_array_equal(window.base_rgb, ramp)
         np.testing.assert_array_equal(window.preview_rgb, np.full_like(ramp, 0.5))

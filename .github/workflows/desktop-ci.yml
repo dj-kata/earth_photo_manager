@@ -1,0 +1,77 @@
+name: Desktop CI (Linux and macOS)
+
+on:
+  push:
+    branches: [main, feature/cross-platform-ci]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x64
+            machine: x86_64
+          - runner: macos-15
+            platform: macos-arm64
+            machine: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      QT_QPA_PLATFORM: offscreen
+      UV_PROJECT_ENVIRONMENT: .venv-agent
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Install Linux Qt runtime libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libxcb-cursor0
+
+      - name: Install locked dependencies
+        run: uv sync --locked
+
+      - name: Check architecture and RAW decoder imports
+        env:
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+        run: |
+          uv run --locked python -c 'import os, platform; assert platform.machine() == os.environ["EXPECTED_MACHINE"], platform.machine(); import rawpy; print("LibRaw:", rawpy.libraw_version)'
+
+      - name: Run tests
+        run: uv run --locked python -m unittest discover -s tests -v
+
+      - name: Open and close the source app
+        run: uv run --locked python earth_photo_manager.pyw --smoke-test
+
+      - name: Build with cx_Freeze
+        run: uv run --locked python setup.py build_exe
+
+      - name: Open and close a copy of the frozen app
+        run: |
+          mkdir "${RUNNER_TEMP}/earth-smoke"
+          cp -a earth_photo_manager "${RUNNER_TEMP}/earth-smoke/"
+          cd "${RUNNER_TEMP}/earth-smoke"
+          ./earth_photo_manager/earth_photo_manager --smoke-test
+
+      - name: Archive the experimental build
+        run: tar -czf "earth_photo_manager-${{ matrix.platform }}.tar.gz" earth_photo_manager
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: earth_photo_manager-${{ matrix.platform }}.tar.gz
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
