@@ -21,11 +21,13 @@ make
 
 ### Windows 版のリリース
 
-1. リリースするコミットの `version.txt` を更新し、そのコミットの [Desktop CI](https://github.com/dj-kata/earth_photo_manager/actions/workflows/desktop-ci.yml) を通す。
-2. 成功した実行の **Artifacts** から `earth_photo_manager_win64.zip` を取得し、別フォルダに展開して実機確認する。
-3. 確認に使った ZIP を、同じコミットのタグに対応する GitHub Release に手動で添付する。移行期間は同じ ZIP を `earth_photo_manager.zip` の名前でも添付する。旧版は最新リリースで旧名だけを探すため、移行版を飛ばした利用者も更新できるよう旧名はしばらく残す。
+1. `version.txt` を次のバージョンに更新して `main` に取り込む。
+2. そのコミットの [Desktop CI](https://github.com/dj-kata/earth_photo_manager/actions/workflows/desktop-ci.yml) が成功したら、**Artifacts** の `earth_photo_manager_win64.zip` を必要に応じて実機で確認する。
+3. 同じコミットに、`version.txt` と一致するバージョンタグ（例: `0.1.10` または `v0.1.10`）を付けてpushする。
 
-新しい Windows 版の自動更新は新名を優先し、なければ旧名を探します。更新先は GitHub Releases のままで、Actions Artifacts から直接更新することはありません。タグを作っても Release や ZIP の公開は自動では行われません。
+タグのpushで CI が実行され、テスト、ZIPからの起動・終了、バージョンの照合がすべて成功した場合だけ、GitHub Release が自動公開されます。旧版向けに同じ ZIP を `earth_photo_manager.zip` の名前でも添付します。通常のブランチpushや手動実行では、Artifacts を作るだけで公開しません。
+
+新しい Windows 版の自動更新は新名を優先し、なければ旧名を探します。更新先は GitHub Releases のままで、Actions Artifacts から直接更新することはありません。Linux / macOS は Release の公開対象外です。
 
 ### Linux / macOS の実験的な CI
 

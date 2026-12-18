@@ -3,6 +3,7 @@ name: Desktop CI (Windows, Linux and macOS)
 on:
   push:
     branches: [main, feature/cross-platform-ci]
+    tags: ['*.*.*']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -111,3 +112,81 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 7
+
+  verify-release-zip:
+    name: Verify the Windows release ZIP
+    needs: smoke
+    if: github.event_name != 'push' || !github.event.deleted
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download the tested Windows ZIP
+        uses: actions/download-artifact@v8
+        with:
+          name: earth_photo_manager_win64.zip
+          path: release
+          skip-decompress: true
+
+      - name: Verify the ZIP layout and release version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            if [[ ! "$GITHUB_REF_NAME" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo 'Release tags must use X.Y.Z or vX.Y.Z.'
+              exit 1
+            fi
+            git merge-base --is-ancestor HEAD refs/remotes/origin/main || {
+              echo 'The tagged commit must be on main.'
+              exit 1
+            }
+          fi
+
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          version = Path("version.txt").read_text(encoding="utf-8-sig").splitlines()[0].strip()
+          with ZipFile("release/earth_photo_manager_win64.zip") as archive:
+              archive.getinfo("earth_photo_manager/earth_photo_manager.exe")
+              packaged = archive.read("earth_photo_manager/version.txt").decode("utf-8-sig")
+              if packaged.splitlines()[0].strip() != version:
+                  raise SystemExit("The ZIP version differs from version.txt.")
+          if os.environ["GITHUB_REF_TYPE"] == "tag":
+              if os.environ["GITHUB_REF_NAME"].removeprefix("v") != version.removeprefix("v"):
+                  raise SystemExit("The release tag differs from version.txt.")
+          PY
+
+  publish-windows:
+    name: Publish the Windows release
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    needs: verify-release-zip
+    permissions:
+      contents: write
+    concurrency:
+      group: windows-release-${{ github.ref }}
+      cancel-in-progress: false
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Download the verified Windows ZIP
+        uses: actions/download-artifact@v8
+        with:
+          name: earth_photo_manager_win64.zip
+          path: release
+          skip-decompress: true
+
+      - name: Publish both filenames on the existing version tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          cp release/earth_photo_manager_win64.zip release/earth_photo_manager.zip
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes \
+            release/earth_photo_manager_win64.zip release/earth_photo_manager.zip
