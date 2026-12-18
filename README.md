@@ -11,13 +11,29 @@
 uv run python earth_photo_manager.pyw
 ```
 
-### ビルド
+### ローカルビルド（Windows）
 
 `.env.sample` を `.env` にコピーして `WUV` を設定したあと、以下を実行します。
 
 ```sh
 make
 ```
+
+### Windows 版のリリース
+
+1. `version.txt` を次のバージョンに更新して `main` に取り込む。
+2. そのコミットの [Desktop CI](https://github.com/dj-kata/earth_photo_manager/actions/workflows/desktop-ci.yml) が成功したら、**Artifacts** の `earth_photo_manager_win64.zip` を必要に応じて実機で確認する。
+3. 同じコミットに、`version.txt` と一致するバージョンタグ（例: `0.1.10` または `v0.1.10`）を付けてpushする。
+
+タグのpushで CI が実行され、テスト、ZIPからの起動・終了、バージョンの照合がすべて成功した場合だけ、GitHub Release が自動公開されます。旧版向けに同じ ZIP を `earth_photo_manager.zip` の名前でも添付します。通常のブランチpushや手動実行では、Artifacts を作るだけで公開しません。
+
+新しい Windows 版の自動更新は新名を優先し、なければ旧名を探します。更新先は GitHub Releases のままで、Actions Artifacts から直接更新することはありません。Linux / macOS は Release の公開対象外です。
+
+### Linux / macOS の実験的な CI
+
+[Desktop CI](https://github.com/dj-kata/earth_photo_manager/actions/workflows/desktop-ci.yml) は Ubuntu 22.04 x64 と macOS 15 (Apple Silicon) で、ロックされた依存関係のインストール、テスト、ソース版と cx_Freeze ビルドの起動・終了を確認します。いずれも画面を表示しない自動テストです。
+
+成功した実行の Artifacts から試験ビルドを取得できます。正式な配布・サポート対象は引き続き Windows です。Linux / macOS では自動更新は無効です。別フォルダに展開して試してください。macOS の試験ビルドは公証済みの .app ではありません。Finder からの初回起動や OS のアクセス権限は CI の確認対象外です。
 
 ## 現在の機能
 
