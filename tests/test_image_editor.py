@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -30,6 +31,13 @@ _application = QApplication.instance() or QApplication([])
 
 
 class ImageEditorTest(unittest.TestCase):
+    def _wait_for_preview(self, predicate):
+        deadline = time.monotonic() + 2.0
+        while not predicate():
+            if time.monotonic() >= deadline:
+                self.fail("Timed out waiting for the image preview")
+            QTest.qWait(10)
+
     def _source_image(self, directory: Path, name: str = "source.jpg") -> Path:
         image = QImage(120, 80, QImage.Format.Format_RGB32)
         image.fill(QColor("#336699"))
@@ -322,35 +330,35 @@ class ImageEditorTest(unittest.TestCase):
         window.crop_button.click()
         before = window._output_image
         window.blur_slider.setValue(20)
-        QTest.qWait(90)
+        self._wait_for_preview(lambda: window._output_image != before)
         self.assertNotEqual(canvas._image, image)
         self.assertNotEqual(window._output_image, before)
         self.assertEqual(window._image, image)
         self.assertFalse(window.copy_button.isEnabled())
         self.assertFalse(window.save_button.isEnabled())
         window.mosaic_slider.setValue(10)
-        QTest.qWait(90)
-        self.assertEqual(window._output_image, window._mosaic(before, 10))
+        mosaic = window._mosaic(before, 10)
+        self._wait_for_preview(lambda: window._output_image == mosaic)
         window.cancel_preview_button.click()
         self.assertEqual(window._output_image, before)
         self.assertEqual(canvas._image, image)
         self.assertTrue(window.copy_button.isEnabled())
         window.blur_slider.setValue(25)
         QTest.keyClick(window.blur_slider, Qt.Key.Key_Escape)
-        QTest.qWait(180)
+        self.assertFalse(window._preview_timer.isActive())
         self.assertEqual(window._output_image, before)
         self.assertEqual(len(window._undo_stack), 1)
         window.blur_slider.setValue(30)
         window.blur_slider.setValue(40)
-        QTest.qWait(90)
+        expected_blur = window._gaussian_blur(before, 40).convertToFormat(before.format())
+        self._wait_for_preview(lambda: window._output_image == expected_blur)
         preview = window._output_image
-        self.assertEqual(preview, window._gaussian_blur(before, 40).convertToFormat(before.format()))
         window.blur_button.click()
         self.assertEqual(window._output_image, preview)
         self.assertEqual(len(window._undo_stack), 2)
         window.mosaic_slider.setValue(12)
         window.clear_button.click()
-        QTest.qWait(90)
+        self.assertFalse(window._preview_timer.isActive())
         self.assertEqual(window._output_image, preview)
         window.undo_button.click()
         self.assertEqual(window._output_image, before)
@@ -375,7 +383,8 @@ class ImageEditorTest(unittest.TestCase):
             canvas._update_selection(QPointF(100, 70))
             slider.setValue(20)
             if slider is window.blur_slider:
-                QTest.qWait(90)
+                before = window._output_image
+                self._wait_for_preview(lambda: window._output_image != before)
                 preview = window._output_image
                 QTest.mouseClick(canvas, left, pos=start)
                 self.assertEqual(window._image, preview)
