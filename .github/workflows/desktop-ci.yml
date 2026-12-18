@@ -2,7 +2,7 @@ name: Desktop CI (Windows, Linux and macOS)
 
 on:
   push:
-    branches: [main, feature/web-release]
+    branches: [main]
     tags: ['*.*.*']
   pull_request:
     branches: [main]
@@ -12,6 +12,11 @@ on:
         description: 'Windows release version (e.g. 0.1.10). Select main. Leave blank for CI only.'
         required: false
         type: string
+      build_macos:
+        description: 'Also build and upload an experimental macOS package'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -70,10 +75,11 @@ jobs:
         run: uv run --locked python earth_photo_manager.pyw --smoke-test
 
       - name: Build with cx_Freeze
+        if: runner.os != 'macOS' || (github.event_name == 'workflow_dispatch' && inputs.build_macos)
         run: uv run --locked python setup.py build_exe
 
       - name: Open and close a copy of the frozen app
-        if: runner.os != 'Windows'
+        if: runner.os == 'Linux' || (runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.build_macos)
         run: |
           mkdir "${RUNNER_TEMP}/earth-smoke"
           cp -a earth_photo_manager "${RUNNER_TEMP}/earth-smoke/"
@@ -81,7 +87,7 @@ jobs:
           ./earth_photo_manager/earth_photo_manager --smoke-test
 
       - name: Archive the Linux or macOS build
-        if: runner.os != 'Windows'
+        if: runner.os == 'Linux' || (runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.build_macos)
         run: tar -czf "${{ matrix.archive }}" earth_photo_manager
 
       - name: Create the Windows distribution ZIP
@@ -112,6 +118,7 @@ jobs:
           }
 
       - uses: actions/upload-artifact@v7
+        if: runner.os != 'macOS' || (github.event_name == 'workflow_dispatch' && inputs.build_macos)
         with:
           path: ${{ matrix.archive }}
           archive: false
