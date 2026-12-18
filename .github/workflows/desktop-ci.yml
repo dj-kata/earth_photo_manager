@@ -2,11 +2,16 @@ name: Desktop CI (Windows, Linux and macOS)
 
 on:
   push:
-    branches: [main, feature/cross-platform-ci]
+    branches: [main, feature/web-release]
     tags: ['*.*.*']
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      release_version:
+        description: 'Windows release version (e.g. 0.1.10). Select main. Leave blank for CI only.'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -116,6 +121,8 @@ jobs:
   verify-release-zip:
     name: Verify the Windows release ZIP
     needs: smoke
+    outputs:
+      release_tag: ${{ steps.verify.outputs.release_tag }}
     if: github.event_name != 'push' || !github.event.deleted
     runs-on: ubuntu-22.04
     timeout-minutes: 10
@@ -133,15 +140,28 @@ jobs:
           skip-decompress: true
 
       - name: Verify the ZIP layout and release version
+        id: verify
+        env:
+          REQUESTED_RELEASE: ${{ inputs.release_version }}
         shell: bash
         run: |
-          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            if [[ ! "$GITHUB_REF_NAME" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo 'Release tags must use X.Y.Z or vX.Y.Z.'
+          export RELEASE_TAG=''
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && -n "$REQUESTED_RELEASE" ]]; then
+            if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+              echo 'Select the main branch to publish a release.'
+              exit 1
+            fi
+            RELEASE_TAG="$REQUESTED_RELEASE"
+          elif [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_TYPE" == "tag" ]]; then
+            RELEASE_TAG="$GITHUB_REF_NAME"
+          fi
+          if [[ -n "$RELEASE_TAG" ]]; then
+            if [[ ! "$RELEASE_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo 'Release versions must use X.Y.Z or vX.Y.Z.'
               exit 1
             fi
             git merge-base --is-ancestor HEAD refs/remotes/origin/main || {
-              echo 'The tagged commit must be on main.'
+              echo 'The release commit must be on main.'
               exit 1
             }
           fi
@@ -157,19 +177,20 @@ jobs:
               packaged = archive.read("earth_photo_manager/version.txt").decode("utf-8-sig")
               if packaged.splitlines()[0].strip() != version:
                   raise SystemExit("The ZIP version differs from version.txt.")
-          if os.environ["GITHUB_REF_TYPE"] == "tag":
-              if os.environ["GITHUB_REF_NAME"].removeprefix("v") != version.removeprefix("v"):
-                  raise SystemExit("The release tag differs from version.txt.")
+          tag = os.environ["RELEASE_TAG"]
+          if tag and tag.removeprefix("v") != version.removeprefix("v"):
+              raise SystemExit("The release version differs from version.txt.")
           PY
+          printf 'release_tag=%s\n' "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
 
   publish-windows:
     name: Publish the Windows release
-    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    if: needs.verify-release-zip.outputs.release_tag != ''
     needs: verify-release-zip
     permissions:
       contents: write
     concurrency:
-      group: windows-release-${{ github.ref }}
+      group: windows-release-${{ needs.verify-release-zip.outputs.release_tag }}
       cancel-in-progress: false
     runs-on: ubuntu-22.04
     timeout-minutes: 15
@@ -181,12 +202,18 @@ jobs:
           path: release
           skip-decompress: true
 
-      - name: Publish both filenames on the existing version tag
+      - name: Publish both ZIP filenames
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.verify-release-zip.outputs.release_tag }}
         shell: bash
         run: |
           cp release/earth_photo_manager_win64.zip release/earth_photo_manager.zip
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            # Create an exact ref, never move an existing tag or guess the target.
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="refs/tags/$RELEASE_TAG" -f sha="$GITHUB_SHA"
+          fi
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --generate-notes \
             release/earth_photo_manager_win64.zip release/earth_photo_manager.zip
