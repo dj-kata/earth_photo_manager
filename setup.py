@@ -28,26 +28,28 @@ def add_if_exists(include_files: list[tuple[str, str]], src: str, dst: str) -> N
 
 include_files: list[tuple[str, str]] = []
 
-try:
-    import PySide6
+# POSIX relies on cx_Freeze's Qt hook to preserve the native plugin layout.
+if sys.platform == "win32":
+    try:
+        import PySide6
 
-    pyside6_path = Path(PySide6.__file__).parent
-    add_if_exists(include_files, str(pyside6_path / "plugins"), "lib/PySide6/plugins")
-    add_if_exists(
-        include_files,
-        str(pyside6_path / "translations"),
-        "lib/PySide6/translations",
-    )
+        pyside6_path = Path(PySide6.__file__).parent
+        add_if_exists(include_files, str(pyside6_path / "plugins"), "lib/PySide6/plugins")
+        add_if_exists(
+            include_files,
+            str(pyside6_path / "translations"),
+            "lib/PySide6/translations",
+        )
 
-    qt_conf = Path("build/qt.conf")
-    qt_conf.parent.mkdir(parents=True, exist_ok=True)
-    qt_conf.write_text(
-        "[Paths]\nPrefix = .\nBinaries = .\nPlugins = lib/PySide6/plugins\n",
-        encoding="utf-8",
-    )
-    include_files.append((str(qt_conf), "qt.conf"))
-except ImportError:
-    print("Warning: PySide6 not found. Build may not work correctly.")
+        qt_conf = Path("build/qt.conf")
+        qt_conf.parent.mkdir(parents=True, exist_ok=True)
+        qt_conf.write_text(
+            "[Paths]\nPrefix = .\nBinaries = .\nPlugins = lib/PySide6/plugins\n",
+            encoding="utf-8",
+        )
+        include_files.append((str(qt_conf), "qt.conf"))
+    except ImportError:
+        print("Warning: PySide6 not found. Build may not work correctly.")
 
 
 add_if_exists(include_files, "LICENSE", "LICENSE")
@@ -106,7 +108,7 @@ build_exe_options = {
         "PySide6.QtWebEngineWidgets",
     ],
     "include_files": include_files,
-    "include_msvcr": True,
+    "include_msvcr": sys.platform == "win32",
     "zip_include_packages": [],
     "zip_exclude_packages": ["PySide6"],
     "optimize": 2,
@@ -130,9 +132,16 @@ class build_exe(cx_build_exe):
         shutil.rmtree(dst / "sample", ignore_errors=True)
 
 
+# cx_Freeze accepts the .pyw suffix on Windows only.
+entry_script = Path(ENTRY_POINT)
+if sys.platform != "win32":
+    entry_script = Path("build") / entry_script.with_suffix(".py").name
+    entry_script.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(ENTRY_POINT, entry_script)
+
 executables = [
     Executable(
-        script=ENTRY_POINT,
+        script=str(entry_script),
         base=base,
         target_name=EXE_NAME,
         icon=str(ICON_FILE) if ICON_FILE.exists() else None,
