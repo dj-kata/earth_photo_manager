@@ -28,7 +28,7 @@ jobs:
           - runner: windows-2025
             platform: windows-x64
             machine: amd64
-            archive: earth_photo_manager.zip
+            archive: earth_photo_manager_win64.zip
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     env:
@@ -82,7 +82,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          # Match the Windows Makefile's output name and top-level folder.
+          # Keep the top-level app folder expected by the Windows updater.
           Remove-Item -Path 'earth_photo_manager/lib/PySide6/Qt6WebEngine*.dll' -Force -ErrorAction SilentlyContinue
           uv run --locked python -m zipfile -c '${{ matrix.archive }}' earth_photo_manager
 

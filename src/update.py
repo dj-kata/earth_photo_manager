@@ -22,7 +22,8 @@ from src.app_paths import app_root
 
 GITHUB_REPOSITORY = "dj-kata/earth_photo_manager"
 LATEST_RELEASE_URL = f"https://api.github.com/repos/{GITHUB_REPOSITORY}/releases/latest"
-RELEASE_ASSET_NAME = "earth_photo_manager.zip"
+RELEASE_ASSET_NAME = "earth_photo_manager_win64.zip"
+LEGACY_RELEASE_ASSET_NAME = "earth_photo_manager.zip"
 APP_FOLDER_NAME = "earth_photo_manager"
 EXE_NAME = (
     "earth_photo_manager.exe" if sys.platform == "win32" else "earth_photo_manager"
@@ -210,11 +211,13 @@ def _asset_download_url(release: dict[str, object]) -> str | None:
     if not isinstance(assets, list):
         return None
 
-    for asset in assets:
-        if not isinstance(asset, dict):
-            continue
-        if asset.get("name") == RELEASE_ASSET_NAME:
-            return str(asset.get("browser_download_url") or "")
+    for asset_name in (RELEASE_ASSET_NAME, LEGACY_RELEASE_ASSET_NAME):
+        for asset in assets:
+            if not isinstance(asset, dict) or asset.get("name") != asset_name:
+                continue
+            url = asset.get("browser_download_url")
+            if isinstance(url, str) and url.strip():
+                return url.strip()
     return None
 
 
