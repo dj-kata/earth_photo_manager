@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait
 from datetime import datetime
+import logging
 import math
 import os
 from stat import S_ISREG
@@ -78,7 +79,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.flow_layout import FlowLayout
-from src.photo_culling import Sample, analyze, raw_targets, similar_neighbors
+from src.photo_culling import RawTarget, Sample, analyze, raw_targets, similar_neighbors
 from src.models import (
     IMAGE_EXTENSIONS,
     RAW_EXTENSIONS,
@@ -548,6 +549,9 @@ TRANSLATIONS = {
         "similar": "Highlight similar neighbors",
         "bright": "Brightness ≥",
         "analyzing": "Analyzing…",
+        "scan_raw": "Checking RAW files…",
+        "raw_result": "RAW files deleted: {count}. Skipped: {skipped}.",
+        "analysis_failed": "Analysis failed. Toggle the filter to retry.",
         "raw_only": "Delete RAW only",
         "no_raw": "No unique RAW match for the selected JPEGs.",
         "keep_jpeg": "Keep JPEGs. Skipped {skipped} selections.",
@@ -924,6 +928,9 @@ TRANSLATIONS = {
         "similar": "前後の類似写真を強調",
         "bright": "明るさ ≥",
         "analyzing": "解析中…",
+        "scan_raw": "RAWファイルを確認中…",
+        "raw_result": "RAWを{count}件削除、{skipped}件スキップしました。",
+        "analysis_failed": "解析失敗。再度オンにすると再試行します。",
         "raw_only": "RAWだけ削除",
         "no_raw": "選択したJPEGに対応するRAWを一意に特定できません。",
         "keep_jpeg": "JPEGは残します。対象外・候補不明の {skipped} 件はスキップします。",
@@ -2335,6 +2342,7 @@ class MainWindow(QMainWindow):
         )
         self.thumbnail_executor = ThreadPoolExecutor(max_workers=THUMBNAIL_WORKER_COUNT)
         self.samples: dict[Path, Sample | None] = {}
+        self.raw_scan_cancel: Event | None = None
         self.analysis_cancel = Event()
         self.analysis_future: Future | None = None
         self.analysis_timer = self._thumbnail_timer(100, self._collect_analysis)
@@ -2519,7 +2527,7 @@ class MainWindow(QMainWindow):
         self.brightness.setEnabled(False)
         self.analysis_label = QLabel()
         self.bright_checkbox.toggled.connect(self.brightness.setEnabled)
-        self.bright_checkbox.toggled.connect(self._change_analysis)
+        self.bright_checkbox.toggled.connect(self._change_brightness)
         self.similar_checkbox.toggled.connect(self._change_analysis)
         self.brightness.valueChanged.connect(self._apply_brightness)
         self.raw_developed_filter_checkbox = QCheckBox()
@@ -3337,7 +3345,58 @@ class MainWindow(QMainWindow):
         return any(self.tag_store.image_tag_ids(image.path) for image in images)
 
     def _delete_raw_only(self, images: list[ImageFile]) -> None:
-        targets = raw_targets(images)
+        if self.raw_scan_cancel is not None:
+            return
+        cancel = self.raw_scan_cancel = Event()
+        try:
+            self._confirm_raw_deletion(images, cancel)
+        finally:
+            cancel.set()
+            self.raw_scan_cancel = None
+
+    def _scan_raw(self, images: list[ImageFile], cancel: Event) -> dict[Path, RawTarget] | None:
+        # A modal event loop keeps the UI responsive without allowing a second delete.
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self._tr("raw_only"))
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel(self._tr("scan_raw")))
+        bar = QProgressBar()
+        bar.setRange(0, 0)
+        layout.addWidget(bar)
+        button = QPushButton(self._tr("thumbnail_cache_cancel"))
+        button.clicked.connect(dialog.reject)
+        layout.addWidget(button)
+        future = self.thumbnail_executor.submit(raw_targets, images, cancel)
+
+        def poll() -> None:
+            if cancel.is_set():
+                dialog.reject()
+            elif future.done():
+                dialog.accept()
+
+        timer = QTimer(dialog)
+        timer.timeout.connect(poll)
+        timer.start(50)
+        accepted = dialog.exec()
+        timer.stop()
+        dialog.deleteLater()
+        if not accepted or cancel.is_set():
+            cancel.set()
+            future.cancel()
+            return None
+        try:
+            return future.result()
+        except CancelledError:
+            return None
+        except Exception:
+            logging.exception("RAW search failed")
+            QMessageBox.warning(self, self._tr("raw_only"), self._tr("no_raw"))
+            return None
+
+    def _confirm_raw_deletion(self, images: list[ImageFile], cancel: Event) -> None:
+        targets = self._scan_raw(images, cancel)
+        if targets is None or cancel.is_set():
+            return
         title = self._tr("raw_only")
         if not targets:
             QMessageBox.information(self, title, self._tr("no_raw"))
@@ -3350,26 +3409,33 @@ class MainWindow(QMainWindow):
         dialog.setTextFormat(Qt.PlainText)
         dialog.setText(self._tr("keep_jpeg", skipped=len(images) - len(targets))
                        + "\n" + self._tr(key, count=len(targets)))
-        dialog.setInformativeText("\n".join(map(str, list(targets)[:5])))
+        pairs = [f"{pair.jpeg} → {pair.raw}" for pair in targets.values()]
+        dialog.setInformativeText("\n".join(pairs[:5]))
         if len(targets) > 5:
-            dialog.setDetailedText("\n".join(map(str, targets)))
+            dialog.setDetailedText("\n".join(pairs))
         dialog.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
         dialog.setDefaultButton(QMessageBox.No)
-        if dialog.exec() != QMessageBox.Yes:
+        if dialog.exec() != QMessageBox.Yes or cancel.is_set():
+            return
+        verified = self._scan_raw(images, cancel)
+        if verified is None or cancel.is_set():
             return
         count = 0
-        for raw, jpeg in targets.items():
+        errors = []
+        for raw, pair in targets.items():
+            if verified.get(raw) != pair or not pair.unchanged():
+                continue
             try:
-                if not jpeg.is_file():
-                    raise FileNotFoundError(str(jpeg))
                 self._delete_image_file(raw, mode)
                 count += 1
             except OSError as exc:
-                QMessageBox.warning(self, title, self._tr("delete_files_failed", name=raw.name, error=exc))
-        self.raw_developed_filter_cache.clear()
-        self._apply_tag_filters()
-        key = "deleted_files_permanent" if permanent else "deleted_files_trash"
-        self.status.setText(self._tr(key, count=count))
+                errors.append(self._tr("delete_files_failed", name=raw.name, error=exc))
+        if count:
+            self.raw_developed_filter_cache.clear()
+            self._apply_tag_filters()
+        self.status.setText(self._tr("raw_result", count=count, skipped=len(images) - count))
+        if errors:
+            QMessageBox.warning(self, title, "\n".join(errors))
 
     def _delete_selected_images(self) -> None:
         images = self._selected_images()
@@ -3482,6 +3548,7 @@ class MainWindow(QMainWindow):
         for path in deleted_paths:
             self.thumbnail_queue.pop(path, None)
             self._invalidate_thumbnail(path)
+            self.samples.pop(path, None)
         self._save_pending_thumbnails()
         self._apply_tag_filters(preserve_selection=False)
         self._restore_selection_after_delete(
@@ -3548,6 +3615,8 @@ class MainWindow(QMainWindow):
         # Existing workers may finish a disk write but cannot publish old icons.
         # Keep their slots accounted for until they actually finish.
         self.thumbnail_ignored_futures.update(self.thumbnail_futures)
+        if self.raw_scan_cancel is not None:
+            self.raw_scan_cancel.set()
         self._stop_analysis()
         self.samples.clear()
         self.images.clear()
@@ -3970,7 +4039,17 @@ class MainWindow(QMainWindow):
             self.analysis_timer.start()
             return
         self._stop_analysis()
-        self.samples.update(future.result())
+        try:
+            results = future.result()
+        except CancelledError:
+            return
+        except Exception:
+            logging.exception("Photo analysis worker failed")
+            self.analysis_label.setText(self._tr("analysis_failed"))
+            return
+        for image in self.images:
+            if image.path in results:
+                self.samples[image.path] = results[image.path]
         self._apply_tag_filters()
 
     def _change_analysis(self) -> None:
@@ -3978,10 +4057,18 @@ class MainWindow(QMainWindow):
         self._refresh_filter_chips()
         self._apply_tag_filters()
 
+    def _change_brightness(self, enabled: bool) -> None:
+        self._start_analysis()
+        self._refresh_filter_chips()
+        if not enabled or self.analysis_future is None:
+            self._apply_tag_filters()
+
     def _apply_brightness(self) -> None:
-        self._apply_tag_filters()
+        if self.analysis_future is None:
+            self._apply_tag_filters()
 
     def _apply_tag_filters(self, preserve_selection: bool = True) -> None:
+        scroll = self.file_list.verticalScrollBar().value()
         current = self._current_image()
         current_path = (
             current.path if preserve_selection and current is not None else None
@@ -3993,7 +4080,9 @@ class MainWindow(QMainWindow):
         )
 
         self.file_list.setUpdatesEnabled(False)
-        self.file_list.clear()
+        # Avoid clearing the preview while replacing a still-visible current item.
+        with QSignalBlocker(self.file_list):
+            self.file_list.clear()
         self.file_list.reset_range_selection_anchor()
         self.file_items_by_path.clear()
         self.thumbnail_applied_paths_by_source.clear()
@@ -4019,6 +4108,10 @@ class MainWindow(QMainWindow):
                 item.setSelected(True)
         if current_path is not None:
             restored_current_item = self.file_items_by_path.get(str(current_path))
+        if restored_current_item is None and current_path is not None:
+            restored_current_item = min(
+                self.file_list.selectedItems(), key=self.file_list.row, default=None
+            )
         if restored_current_item is not None:
             self.file_list.setCurrentItem(
                 restored_current_item,
@@ -4035,13 +4128,16 @@ class MainWindow(QMainWindow):
             self._set_info_rows([])
             self.settings.set_selected_image_path(None)
 
+        if preserve_selection:
+            self.file_list.verticalScrollBar().setValue(scroll)
         self._update_thumbnail_status()
         self._refresh_visible_thumbnail_icons()
         self._schedule_visible_thumbnail_priority()
 
     def _image_matches_tag_filters(self, image: ImageFile) -> bool:
-        if self.bright_checkbox.isChecked():
-            sample = self.samples.get(image.path)
+        # Missing means pending. A completed decode failure is explicitly None.
+        if self.bright_checkbox.isChecked() and image.path in self.samples:
+            sample = self.samples[image.path]
             if sample is None or sample.brightness < self.brightness.value():
                 return False
         if (
@@ -5080,7 +5176,9 @@ class MainWindow(QMainWindow):
         self.status.setText(self._tr("image_editor_copied"))
 
     def _on_edited_image_saved(self, path: Path) -> None:
-        if self.current_folder is not None and path.parent == self.current_folder:
+        if self.current_folder is not None and (
+            path.parent == self.current_folder or any(image.path == path for image in self.images)
+        ):
             self.load_folder_images(self.current_folder, preserve_view_state=True)
 
     def _open_raw_development_for_current_image(self) -> None:
@@ -6581,6 +6679,8 @@ class MainWindow(QMainWindow):
             if not window.close():
                 event.ignore()
                 return
+        if self.raw_scan_cancel is not None:
+            self.raw_scan_cancel.set()
         self._stop_analysis()
         self.thumbnail_closing = True
         self.bulk_tag_executor.shutdown(wait=False, cancel_futures=True)

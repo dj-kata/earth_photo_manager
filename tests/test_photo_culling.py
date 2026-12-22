@@ -48,6 +48,9 @@ class CullingTests(unittest.TestCase):
         self.assertEqual(raw_targets(images), {})
         extra.unlink()
         view = Mock(spec=MainWindow)
+        view.raw_scan_cancel = None
+        view._confirm_raw_deletion = MainWindow._confirm_raw_deletion.__get__(view)
+        view._scan_raw = lambda images, cancel: raw_targets(images, cancel)
         view.settings = Mock()
         view.language = "ja"
         view._tr = MainWindow._tr.__get__(view)
