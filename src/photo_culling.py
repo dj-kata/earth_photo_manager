@@ -128,6 +128,7 @@ class _DirectoryIndex:
         self.stamps: dict[Path, tuple[int, ...]] = {}
         self.handles: dict[Path, int] = {}
         self.checking: Path | None = None
+        self.inconsistent = False
 
     def close(self) -> None:
         if os.name == "nt":
@@ -137,6 +138,7 @@ class _DirectoryIndex:
         self.entries.clear()
         self.stamps.clear()
         self.checking = None
+        self.inconsistent = False
 
     def begin(self, folder: Path) -> dict[str, int]:
         if folder not in self.entries:
@@ -147,10 +149,14 @@ class _DirectoryIndex:
                 handle = _kernel.FindFirstChangeNotificationW(str(folder), False, 3)
                 if handle not in (None, ctypes.c_void_p(-1).value):
                     self.handles[folder] = handle
-            self.entries[folder] = {}
-        return self.entries[folder]
+        # Overlapping JPEG scopes must never write into an earlier listing.
+        snapshot: dict[str, int] = {}
+        self.entries.setdefault(folder, snapshot)
+        return snapshot
 
     def changed(self, removed: Path | None, cancel: Event) -> bool:
+        if self.inconsistent:
+            return True
         if removed is not None:
             self.entries[removed.parent].pop(removed.name, None)
         for folder, previous in self.entries.items():
@@ -252,6 +258,9 @@ def _scan_folder(
                     stem = path.stem.casefold()
                     if stem in found:
                         found[stem].append(path)
+        if index is not None and snapshot != index.entries[current]:
+            # Even if timestamps agree, these candidates span different listings.
+            index.inconsistent = True
     return found
 
 
@@ -305,6 +314,37 @@ def raw_targets(
     }
 
 
+def _membership_changed(
+    index: _DirectoryIndex,
+    removed: Path | None,
+    cancel: Event,
+    verified: dict[Path, RawTarget],
+) -> bool:
+    """Permanently drop unverified scopes, then check the independent ones."""
+    while verified:
+        index.checking = None
+        try:
+            return index.changed(removed, cancel)
+        except OSError:
+            failed = index.checking
+            logging.exception("Cannot verify RAW directory membership: %s", failed)
+            if failed is None or failed not in index.entries:
+                verified.clear()
+                break
+            for raw, pair in list(verified.items()):
+                scope = pair.jpeg.parent
+                if failed.is_relative_to(scope) or scope.is_relative_to(failed):
+                    del verified[raw]
+            # The failed subtree can no longer contribute to any surviving pair.
+            for folder in list(index.entries):
+                if folder.is_relative_to(failed):
+                    del index.entries[folder]
+            # Keep forcing a listing of our deletion site if it is still in scope.
+            if removed is not None and removed.parent not in index.entries:
+                removed = None
+    return False
+
+
 @dataclass
 class RawBatch:
     approved: dict[Path, RawTarget]
@@ -323,29 +363,14 @@ class RawBatch:
                     break
                 if verified.get(raw) != pair:
                     continue
-                try:
-                    changed = index.changed(removed, cancel)
-                except OSError:
-                    failed = index.checking
-                    logging.exception("Cannot verify RAW directory membership: %s", failed)
-                    # Even a transient error excludes every overlapping JPEG scope.
-                    verified = {
-                        p: t for p, t in verified.items()
-                        if failed is not None and not failed.is_relative_to(t.jpeg.parent)
-                        and not t.jpeg.parent.is_relative_to(failed)
-                    }
-                    changed = True
+                changed = _membership_changed(index, removed, cancel, verified)
                 removed = None
                 if changed:
                     index.close()
                     refreshed = raw_targets(images, cancel, index=index)
                     verified = {p: t for p, t in verified.items() if refreshed.get(p) == t}
-                    try:
-                        if index.changed(None, cancel):
-                            continue  # Still changing; do not chase a moving target.
-                    except OSError:
-                        logging.exception("Cannot validate refreshed RAW scan")
-                        continue
+                    if _membership_changed(index, None, cancel, verified):
+                        continue  # Still changing; do not chase a moving target.
                 if verified.get(raw) != pair or not pair.unchanged() or cancel.is_set():
                     continue
                 try:
