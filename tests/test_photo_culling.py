@@ -50,7 +50,10 @@ class CullingTests(unittest.TestCase):
         view = Mock(spec=MainWindow)
         view.raw_scan_cancel = None
         view._confirm_raw_deletion = MainWindow._confirm_raw_deletion.__get__(view)
-        view._scan_raw = lambda images, cancel: raw_targets(images, cancel)
+        view.thumbnail_closing = False
+        view._scan_raw = lambda images, cancel, batch=None: (
+            batch.run(images, cancel) if batch else raw_targets(images, cancel)
+        )
         view.settings = Mock()
         view.language = "ja"
         view._tr = MainWindow._tr.__get__(view)
@@ -85,6 +88,7 @@ class CullingTests(unittest.TestCase):
         view.thumbnail_applied_paths_by_source = {}
         view._add_file_list_item = MainWindow._add_file_list_item.__get__(view)
         view.preview = Mock()
+        view.preview_window = None
         view.settings = Mock()
         MainWindow._apply_tag_filters(view, preserve_selection=False)
         self.assertEqual(view.file_list.item(0).text(), "≈ 1.png")

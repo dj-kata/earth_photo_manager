@@ -79,7 +79,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.flow_layout import FlowLayout
-from src.photo_culling import RawTarget, Sample, analyze, raw_targets, similar_neighbors
+from src.photo_culling import RawBatch, RawTarget, Sample, analyze, raw_targets, similar_neighbors
 from src.models import (
     IMAGE_EXTENSIONS,
     RAW_EXTENSIONS,
@@ -549,6 +549,7 @@ TRANSLATIONS = {
         "similar": "Highlight similar neighbors",
         "bright": "Brightness ≥",
         "analyzing": "Analyzing…",
+        "delete_raw_progress": "Checking and deleting RAW files…",
         "scan_raw": "Checking RAW files…",
         "raw_result": "RAW files deleted: {count}. Skipped: {skipped}.",
         "analysis_failed": "Analysis failed. Toggle the filter to retry.",
@@ -928,6 +929,7 @@ TRANSLATIONS = {
         "similar": "前後の類似写真を強調",
         "bright": "明るさ ≥",
         "analyzing": "解析中…",
+        "delete_raw_progress": "RAWファイルを再確認して削除中…",
         "scan_raw": "RAWファイルを確認中…",
         "raw_result": "RAWを{count}件削除、{skipped}件スキップしました。",
         "analysis_failed": "解析失敗。再度オンにすると再試行します。",
@@ -2254,6 +2256,17 @@ def _chip_border_color(color: QColor, text_color: str) -> str:
     return darker.name()
 
 
+class RawDeleteProgressDialog(QDialog):
+    """Keep the modal guard until the worker finishes the in-flight removal."""
+
+    def __init__(self, parent: QWidget, cancel: Event) -> None:
+        super().__init__(parent)
+        self.cancel = cancel
+
+    def reject(self) -> None:
+        self.cancel.set()
+
+
 class BulkTagProgressDialog(QDialog):
     def __init__(self, label: str, total: int, parent: QWidget) -> None:
         super().__init__(parent)
@@ -3354,25 +3367,31 @@ class MainWindow(QMainWindow):
             cancel.set()
             self.raw_scan_cancel = None
 
-    def _scan_raw(self, images: list[ImageFile], cancel: Event) -> dict[Path, RawTarget] | None:
+    def _scan_raw(
+        self, images: list[ImageFile], cancel: Event, batch: RawBatch | None = None
+    ) -> dict[Path, RawTarget] | list[tuple[Path, OSError]] | None:
         # A modal event loop keeps the UI responsive without allowing a second delete.
-        dialog = QDialog(self)
+        dialog = RawDeleteProgressDialog(self, cancel) if batch else QDialog(self)
         dialog.setWindowTitle(self._tr("raw_only"))
         layout = QVBoxLayout(dialog)
-        layout.addWidget(QLabel(self._tr("scan_raw")))
+        layout.addWidget(QLabel(self._tr("delete_raw_progress" if batch else "scan_raw")))
         bar = QProgressBar()
         bar.setRange(0, 0)
         layout.addWidget(bar)
         button = QPushButton(self._tr("thumbnail_cache_cancel"))
         button.clicked.connect(dialog.reject)
         layout.addWidget(button)
-        future = self.thumbnail_executor.submit(raw_targets, images, cancel)
+        task = batch.run if batch else raw_targets
+        future = self.thumbnail_executor.submit(task, images, cancel)
 
         def poll() -> None:
-            if cancel.is_set():
-                dialog.reject()
-            elif future.done():
+            if future.done():
                 dialog.accept()
+            elif cancel.is_set():
+                button.setEnabled(False)
+                future.cancel()
+                if not batch:
+                    dialog.reject()
 
         timer = QTimer(dialog)
         timer.timeout.connect(poll)
@@ -3380,7 +3399,7 @@ class MainWindow(QMainWindow):
         accepted = dialog.exec()
         timer.stop()
         dialog.deleteLater()
-        if not accepted or cancel.is_set():
+        if not accepted or (cancel.is_set() and not batch):
             cancel.set()
             future.cancel()
             return None
@@ -3395,7 +3414,7 @@ class MainWindow(QMainWindow):
 
     def _confirm_raw_deletion(self, images: list[ImageFile], cancel: Event) -> None:
         targets = self._scan_raw(images, cancel)
-        if targets is None or cancel.is_set():
+        if not isinstance(targets, dict) or cancel.is_set():
             return
         title = self._tr("raw_only")
         if not targets:
@@ -3417,25 +3436,19 @@ class MainWindow(QMainWindow):
         dialog.setDefaultButton(QMessageBox.No)
         if dialog.exec() != QMessageBox.Yes or cancel.is_set():
             return
-        verified = self._scan_raw(images, cancel)
-        if verified is None or cancel.is_set():
+        # _delete_image_file uses only a worker-local QFile or Path.unlink.
+        batch = RawBatch(targets, lambda path: self._delete_image_file(path, mode))
+        errors = self._scan_raw(images, cancel, batch)
+        if self.thumbnail_closing:
             return
-        count = 0
-        errors = []
-        for raw, pair in targets.items():
-            if verified.get(raw) != pair or not pair.unchanged():
-                continue
-            try:
-                self._delete_image_file(raw, mode)
-                count += 1
-            except OSError as exc:
-                errors.append(self._tr("delete_files_failed", name=raw.name, error=exc))
-        if count:
+        if batch.count:
             self.raw_developed_filter_cache.clear()
             self._apply_tag_filters()
-        self.status.setText(self._tr("raw_result", count=count, skipped=len(images) - count))
+        self.status.setText(self._tr("raw_result", count=batch.count, skipped=len(images) - batch.count))
         if errors:
-            QMessageBox.warning(self, title, "\n".join(errors))
+            QMessageBox.warning(self, title, "\n".join(
+                self._tr("delete_files_failed", name=raw.name, error=exc) for raw, exc in errors
+            ))
 
     def _delete_selected_images(self) -> None:
         images = self._selected_images()
@@ -4113,10 +4126,12 @@ class MainWindow(QMainWindow):
                 self.file_list.selectedItems(), key=self.file_list.row, default=None
             )
         if restored_current_item is not None:
-            self.file_list.setCurrentItem(
-                restored_current_item,
-                QItemSelectionModel.SelectionFlag.NoUpdate,
-            )
+            # Refresh once below, without also invoking _on_current_file_changed.
+            with QSignalBlocker(self.file_list):
+                self.file_list.setCurrentItem(
+                    restored_current_item,
+                    QItemSelectionModel.SelectionFlag.NoUpdate,
+                )
             image = restored_current_item.data(Qt.ItemDataRole.UserRole)
             if isinstance(image, ImageFile):
                 self.settings.set_selected_image_path(image.path)
@@ -4124,6 +4139,8 @@ class MainWindow(QMainWindow):
                 self._refresh_current_image_tags()
         elif self.file_list.currentItem() is None:
             self.preview.set_image(None)
+            if self.preview_window is not None:
+                self.preview_window.set_image(None)
             self._refresh_current_image_tags()
             self._set_info_rows([])
             self.settings.set_selected_image_path(None)

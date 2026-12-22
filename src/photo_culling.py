@@ -8,6 +8,7 @@ from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
+from typing import Callable
 
 import numpy as np
 from PySide6.QtCore import QSize, Qt
@@ -88,10 +89,11 @@ def _linked(info: os.stat_result) -> bool:
     )
 
 
-def _check_directory(folder: Path) -> None:
+def _check_directory(folder: Path) -> os.stat_result:
     info = folder.lstat()
     if _linked(info) or not stat.S_ISDIR(info.st_mode):
         raise OSError(f"Unsafe directory: {folder}")
+    return info
 
 
 def _identity(path: Path) -> FileIdentity:
@@ -118,7 +120,112 @@ class RawTarget:
             return False
 
 
-def _scan_folder(folder: Path, stems: set[str], cancel: Event) -> dict[str, list[Path]]:
+class _DirectoryIndex:
+    """One approved scan. Only our own removals may change its membership."""
+
+    def __init__(self) -> None:
+        self.entries: dict[Path, dict[str, int]] = {}
+        self.stamps: dict[Path, tuple[int, ...]] = {}
+        self.handles: dict[Path, int] = {}
+        self.checking: Path | None = None
+
+    def close(self) -> None:
+        if os.name == "nt":
+            for handle in self.handles.values():
+                _kernel.FindCloseChangeNotification(handle)
+        self.handles.clear()
+        self.entries.clear()
+        self.stamps.clear()
+        self.checking = None
+
+    def begin(self, folder: Path) -> dict[str, int]:
+        if folder not in self.entries:
+            self.stamps[folder] = _stamp(folder)
+            if os.name == "nt":
+                # Windows st_ctime is creation time. Watch file and directory names
+                # before enumerating, without following reparse points recursively.
+                handle = _kernel.FindFirstChangeNotificationW(str(folder), False, 3)
+                if handle not in (None, ctypes.c_void_p(-1).value):
+                    self.handles[folder] = handle
+            self.entries[folder] = {}
+        return self.entries[folder]
+
+    def changed(self, removed: Path | None, cancel: Event) -> bool:
+        if removed is not None:
+            self.entries[removed.parent].pop(removed.name, None)
+        for folder, previous in self.entries.items():
+            if cancel.is_set():
+                raise CancelledError()
+            self.checking = folder
+            stamp = _stamp(folder)
+            check = stamp != self.stamps[folder] or (
+                removed is not None and folder == removed.parent
+            )
+            if os.name == "nt":
+                handle = self.handles.get(folder)
+                if handle is None:
+                    check = True  # Unsupported share: enumerate conservatively.
+                else:
+                    status = _kernel.WaitForSingleObject(handle, 0)
+                    if status == 0:
+                        if not _kernel.FindNextChangeNotification(handle):
+                            raise ctypes.WinError()
+                        check = True
+                    elif status != 258:  # WAIT_TIMEOUT
+                        raise ctypes.WinError()
+            elif stamp[2] % 1_000_000_000 == 0:
+                # A second-resolution change timestamp can hide rapid additions.
+                check = True
+            if not check:
+                continue
+            # Re-read only the affected level. Compare names and kinds, not just
+            # counts: deleting A.nef and adding B.cr3 leaves the count unchanged.
+            count = 0
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if cancel.is_set():
+                        raise CancelledError()
+                    if previous.get(entry.name) != _entry_kind(entry):
+                        return True
+                    count += 1
+            if count != len(previous):
+                return True
+            self.stamps[folder] = stamp
+        return False
+
+
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    _kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel.FindFirstChangeNotificationW.argtypes = [wintypes.LPCWSTR, wintypes.BOOL, wintypes.DWORD]
+    _kernel.FindFirstChangeNotificationW.restype = wintypes.HANDLE
+    _kernel.FindNextChangeNotification.argtypes = [wintypes.HANDLE]
+    _kernel.FindCloseChangeNotification.argtypes = [wintypes.HANDLE]
+    _kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _kernel.WaitForSingleObject.restype = wintypes.DWORD
+
+
+def _stamp(path: Path) -> tuple[int, ...]:
+    info = _check_directory(path)
+    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_mode
+
+
+def _entry_kind(entry: os.DirEntry) -> int:
+    if os.name == "nt":
+        info = entry.stat(follow_symlinks=False)
+        return 0 if _linked(info) else stat.S_IFMT(info.st_mode)
+    if entry.is_symlink():
+        return 0
+    if entry.is_dir(follow_symlinks=False):
+        return stat.S_IFDIR
+    return stat.S_IFREG if entry.is_file(follow_symlinks=False) else 0
+
+
+def _scan_folder(
+    folder: Path, stems: set[str], cancel: Event, index: _DirectoryIndex | None
+) -> dict[str, list[Path]]:
     found = {stem: [] for stem in stems}
     pending = [folder]
     for parent in reversed(folder.absolute().parents):
@@ -128,11 +235,14 @@ def _scan_folder(folder: Path, stems: set[str], cancel: Event) -> dict[str, list
             raise CancelledError()
         current = pending.pop()
         _check_directory(current)
+        snapshot = index.begin(current) if index else None
         with os.scandir(current) as entries:
             for entry in entries:
                 if cancel.is_set():
                     raise CancelledError()
                 info = entry.stat(follow_symlinks=False)
+                if snapshot is not None:
+                    snapshot[entry.name] = 0 if _linked(info) else stat.S_IFMT(info.st_mode)
                 if _linked(info):
                     continue
                 path = Path(entry.path)
@@ -145,7 +255,9 @@ def _scan_folder(folder: Path, stems: set[str], cancel: Event) -> dict[str, list
     return found
 
 
-def raw_targets(images: list[ImageFile], cancel: Event | None = None) -> dict[Path, RawTarget]:
+def raw_targets(
+    images: list[ImageFile], cancel: Event | None = None, *, index: _DirectoryIndex | None = None
+) -> dict[Path, RawTarget]:
     cancel = cancel or Event()
     groups: dict[Path, dict[str, list[Path]]] = {}
     for image in images:
@@ -160,7 +272,7 @@ def raw_targets(images: list[ImageFile], cancel: Event | None = None) -> dict[Pa
         if cancel.is_set():
             raise CancelledError()
         try:
-            found = _scan_folder(folder, set(stems), cancel)
+            found = _scan_folder(folder, set(stems), cancel, index)
             for stem, raws in found.items():
                 # Count even ambiguous forward matches in the reverse lookup.
                 for raw in raws:
@@ -181,8 +293,69 @@ def raw_targets(images: list[ImageFile], cancel: Event | None = None) -> dict[Pa
             logging.exception("Incomplete RAW scan under %s", folder)
             failed.append(folder)
 
+    if index and failed:
+        # Never compare a partial snapshot from a failed subtree.
+        for path in list(index.entries):
+            if any(path.is_relative_to(folder) for folder in failed):
+                del index.entries[path]
     return {
         pair.raw: pair for pair in candidates
         if references[pair.raw_id] == 1
         and not any(pair.raw.is_relative_to(folder) for folder in failed)
     }
+
+
+@dataclass
+class RawBatch:
+    approved: dict[Path, RawTarget]
+    delete: Callable[[Path], None]
+    count: int = 0
+
+    def run(self, images: list[ImageFile], cancel: Event) -> list[tuple[Path, OSError]]:
+        """Run on a worker. Never extend the set confirmed by the user."""
+        errors = []
+        index = _DirectoryIndex()
+        removed = None
+        try:
+            verified = raw_targets(images, cancel, index=index)
+            for raw, pair in self.approved.items():
+                if cancel.is_set():
+                    break
+                if verified.get(raw) != pair:
+                    continue
+                try:
+                    changed = index.changed(removed, cancel)
+                except OSError:
+                    failed = index.checking
+                    logging.exception("Cannot verify RAW directory membership: %s", failed)
+                    # Even a transient error excludes every overlapping JPEG scope.
+                    verified = {
+                        p: t for p, t in verified.items()
+                        if failed is not None and not failed.is_relative_to(t.jpeg.parent)
+                        and not t.jpeg.parent.is_relative_to(failed)
+                    }
+                    changed = True
+                removed = None
+                if changed:
+                    index.close()
+                    refreshed = raw_targets(images, cancel, index=index)
+                    verified = {p: t for p, t in verified.items() if refreshed.get(p) == t}
+                    try:
+                        if index.changed(None, cancel):
+                            continue  # Still changing; do not chase a moving target.
+                    except OSError:
+                        logging.exception("Cannot validate refreshed RAW scan")
+                        continue
+                if verified.get(raw) != pair or not pair.unchanged() or cancel.is_set():
+                    continue
+                try:
+                    self.delete(raw)
+                    removed = raw
+                    self.count += 1
+                except OSError as exc:
+                    errors.append((raw, exc))
+        except CancelledError:
+            pass
+        finally:
+            index.close()
+        return errors

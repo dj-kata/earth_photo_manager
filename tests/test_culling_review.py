@@ -15,7 +15,7 @@ from PySide6.QtWidgets import QApplication, QCheckBox, QLabel, QListWidget, QMes
 from src.main_window import MainWindow, FileListWidget, FILE_DELETE_MODE_PERMANENT, FILE_DELETE_MODE_TRASH
 from src.models import ImageFile
 from src.tag_store import TagStore
-from src.photo_culling import Sample, analyze, raw_targets, similar_neighbors
+from src.photo_culling import RawBatch, Sample, analyze, raw_targets, similar_neighbors
 
 
 class ReviewTests(unittest.TestCase):
@@ -41,7 +41,10 @@ class ReviewTests(unittest.TestCase):
         view._tr = MainWindow._tr.__get__(view)
         view.raw_scan_cancel = None
         view._confirm_raw_deletion = MainWindow._confirm_raw_deletion.__get__(view)
-        view._scan_raw = lambda images, cancel: raw_targets(images)
+        view.thumbnail_closing = False
+        view._scan_raw = lambda images, cancel, batch=None: (
+            batch.run(images, cancel) if batch else raw_targets(images, cancel)
+        )
         view.settings.file_delete_mode.return_value = FILE_DELETE_MODE_PERMANENT
 
     def confirm(self, change=lambda: None):
@@ -372,3 +375,186 @@ class ReviewTests(unittest.TestCase):
 
         with patch("os.scandir", limited), self.assertLogs(level="ERROR"):
             self.assertEqual(list(raw_targets(images)), [good / "a.nef"])
+
+    def batch(self, change, mode=FILE_DELETE_MODE_PERMANENT):
+        other = self.root / "B.jpg"
+        other.touch()
+        other.with_suffix(".nef").touch()
+        self.images.append(ImageFile(other, self.root))
+        self.view.settings.file_delete_mode.return_value = mode
+        deleted = []
+
+        def delete(path, actual_mode):
+            self.assertEqual(actual_mode, mode)
+            if mode == FILE_DELETE_MODE_PERMANENT:
+                path.unlink()
+            else:
+                path.rename(path.with_suffix(".trashed"))
+            deleted.append(path)
+            if len(deleted) == 1:
+                remaining = other.with_suffix(".nef") if path == self.raw else self.raw
+                change(remaining)
+
+        self.view._delete_image_file.side_effect = delete
+        self.confirm()
+        return deleted
+
+    def test_batch_new_candidate(self):
+        deleted = self.batch(lambda raw: raw.with_suffix(".cr3").touch())
+        self.assertEqual(len(deleted), 1)
+
+    def test_batch_nested_candidate_restored_mtime(self):
+        child = self.root / "sub"
+        child.mkdir()
+        def add(raw):
+            before = child.stat()
+            (child / raw.with_suffix(".arw").name).touch()
+            os.utime(child, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(len(self.batch(add, FILE_DELETE_MODE_TRASH)), 1)
+
+    def test_batch_raw_replaced(self):
+        self.assertEqual(len(self.batch(lambda raw: raw.write_bytes(b"changed"))), 1)
+
+    def test_batch_jpeg_removed(self):
+        self.assertEqual(len(self.batch(lambda raw: raw.with_suffix(".jpg").unlink())), 1)
+
+    def test_batch_normal(self):
+        self.assertEqual(len(self.batch(lambda raw: None)), 2)
+
+    def test_batch_normal_trash(self):
+        self.assertEqual(len(self.batch(lambda raw: None, FILE_DELETE_MODE_TRASH)), 2)
+
+    def connected_view(self):
+        v = self.analysis_view()
+        v.preview_window = Mock()
+        v._show_image = Mock(wraps=MainWindow._show_image.__get__(v))
+        v._refresh_current_image_tags.reset_mock()
+        v.file_list.currentItemChanged.connect(MainWindow._on_current_file_changed.__get__(v))
+        v.analysis_future.set_result({i.path: Sample(bytes(3072), 190) for i in v.images})
+        v._collect_analysis()
+        return v
+
+    def test_connected_brightness_preview(self):
+        v = self.connected_view()
+        v._show_image.assert_called_once_with(v.images[1])
+        v._show_info.assert_called_once()
+        v._refresh_current_image_tags.assert_called_once()
+        self.assertEqual(v._selected_images(), v.images)
+
+    def test_connected_similarity_and_normal_navigation(self):
+        v = self.connected_view()
+        for enabled in (True, False):
+            v._show_image.reset_mock()
+            v.similar_checkbox.setChecked(enabled)
+            MainWindow._change_analysis(v)
+            v._show_image.assert_called_once_with(v.images[1])
+        v._show_image.reset_mock()
+        v.file_list.setCurrentRow(2)
+        v._show_image.assert_called_once_with(v.images[2])
+
+    def test_connected_tag_fallback(self):
+        v = self.connected_view()
+        v._show_image.reset_mock()
+        v.include_filter_tag_ids = ["keep"]
+        v.tag_store.image_tag_ids.side_effect = lambda p: ["keep"] if p == v.images[2].path else []
+        v._apply_tag_filters()
+        v._show_image.assert_called_once_with(v.images[2])
+        self.assertEqual(v._selected_images(), [v.images[2]])
+        v.preview_window.set_image.assert_called_with(v.images[2].path)
+
+    def test_connected_empty(self):
+        v = self.connected_view()
+        v.preview.reset_mock()
+        v.preview_window.reset_mock()
+        v.brightness.setValue(200)
+        v._apply_brightness()
+        v.preview.set_image.assert_called_once_with(None)
+        v.preview_window.set_image.assert_called_once_with(None)
+        self.assertIsNone(v._current_image())
+
+    def test_batch_failure_isolated(self):
+        for name in ("one", "two", "three"):
+            folder = self.root / name
+            folder.mkdir()
+            path = folder / "photo.jpg"
+            path.touch()
+            path.with_suffix(".nef").touch()
+            self.images.append(ImageFile(path, folder))
+        # Use disjoint roots and deny the second after deleting the first.
+        images = self.images[1:]
+        approved = raw_targets(images)
+        denied = images[1].folder
+        deleted = []
+        scan = os.scandir
+
+        def limited(path):
+            if deleted and Path(path) == denied:
+                raise PermissionError(path)
+            return scan(path)
+
+        def remove(path):
+            path.unlink()
+            deleted.append(path)
+            if len(deleted) == 1:
+                (denied / "new").touch()
+
+        with patch("os.scandir", limited), self.assertLogs(level="ERROR"):
+            RawBatch(approved, remove).run(images, Event())
+        self.assertEqual(deleted, [images[i].path.with_suffix(".nef") for i in (0, 2)])
+
+    def test_batch_cancel_during_removal(self):
+        cancel = Event()
+        second = self.root / "B.jpg"
+        second.touch()
+        second.with_suffix(".nef").touch()
+        self.images.append(ImageFile(second, self.root))
+        entered = Event()
+        def remove(path):
+            entered.set()
+            cancel.wait(2)
+            path.unlink()
+        batch = RawBatch(raw_targets(self.images), remove)
+        widget = QWidget()
+        widget._tr = self.view._tr
+        with ThreadPoolExecutor(1) as pool:
+            widget.thumbnail_executor = pool
+            def stop():
+                if entered.is_set():
+                    QApplication.activeModalWidget().reject()
+                else:
+                    QTimer.singleShot(10, stop)
+            QTimer.singleShot(10, stop)
+            MainWindow._scan_raw(widget, self.images, cancel, batch)
+            self.assertTrue(cancel.is_set())
+            self.assertEqual(batch.count, 1)
+
+    def test_batch_expected_removal_avoids_recursive_rescan(self):
+        from src import photo_culling
+        with patch.object(photo_culling, "_scan_folder", wraps=photo_culling._scan_folder) as scan:
+            self.assertEqual(len(self.batch(lambda _: None)), 2)
+            self.assertEqual(scan.call_count, 2)
+
+    def test_batch_transient_failure_does_not_reapprove(self):
+        scan = os.scandir
+        fail = Event()
+
+        def once(folder):
+            if fail.is_set():
+                fail.clear()
+                raise OSError("transient error")
+            return scan(folder)
+
+        with patch("os.scandir", once), self.assertLogs(level="ERROR"):
+            self.assertEqual(len(self.batch(lambda _: fail.set())), 1)
+
+    def test_connected_scroll_position(self):
+        v = self.connected_view()
+        v.file_list.resize(100, 34)
+        v.file_list.doItemsLayout()
+        scroll = v.file_list.verticalScrollBar()
+        scroll.setValue(1)
+        self.assertEqual(scroll.value(), 1)
+        v._apply_tag_filters()
+        self.assertEqual(scroll.value(), 1)
+        self.assertEqual(v._selected_images(), v.images)
+        self.assertEqual(v._current_image(), v.images[1])
