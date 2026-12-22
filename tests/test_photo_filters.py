@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QCheckBox, QPushButton
+from PySide6.QtWidgets import QApplication, QCheckBox, QPushButton, QSpinBox
 
 from src.main_window import MainWindow, STATUS_FILTER_FAVORITE
 from src.models import ImageFile
@@ -25,6 +25,8 @@ class PhotoFilterTests(unittest.TestCase):
         view.include_filter_tag_ids = []
         view.exclude_filter_tag_ids = []
         view.raw_developed_filter_checkbox = QCheckBox()
+        view.bright_checkbox = QCheckBox()
+        view.brightness = QSpinBox()
         view.ignore_folder_structure_filter_checkbox = QCheckBox()
         view.clear_all_filter_button = QPushButton()
         view.clear_include_filter_button = QPushButton()
@@ -36,6 +38,17 @@ class PhotoFilterTests(unittest.TestCase):
         view._status_filter_values_for = MainWindow._status_filter_values_for.__get__(view)
         view.tag_store = Mock()
         self.image = ImageFile(path=Path("photos/a.jpg"), root=view.current_folder)
+
+    def test_brightness_is_inclusive_and_clearable(self):
+        view = self.view
+        view.samples = {self.image.path: Mock(brightness=75)}
+        view.bright_checkbox.setChecked(True)
+        view.brightness.setValue(76)
+        self.assertFalse(MainWindow._image_matches_tag_filters(view, self.image))
+        view.brightness.setValue(75)
+        self.assertTrue(MainWindow._image_matches_tag_filters(view, self.image))
+        MainWindow._clear_all_filter_tags(view)
+        self.assertFalse(view.bright_checkbox.isChecked())
 
     def test_only_active_filters_query_store(self):
         view = self.view

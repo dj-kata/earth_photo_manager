@@ -78,6 +78,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.flow_layout import FlowLayout
+from src.photo_culling import Sample, analyze, raw_targets, similar_neighbors
 from src.models import (
     IMAGE_EXTENSIONS,
     RAW_EXTENSIONS,
@@ -544,6 +545,12 @@ TRANSLATIONS = {
         "copy_preview_title": "Copy Preview",
         "copy_preview_unavailable": "Preview unavailable",
         "remove_tag": "Remove tag",
+        "similar": "Highlight similar neighbors",
+        "bright": "Brightness ≥",
+        "analyzing": "Analyzing…",
+        "raw_only": "Delete RAW only",
+        "no_raw": "No unique RAW match for the selected JPEGs.",
+        "keep_jpeg": "Keep JPEGs. Skipped {skipped} selections.",
         "delete_files": "Delete File(s)",
         "delete_files_confirm_trash": "Move {count} selected file(s) to Trash?",
         "delete_files_confirm_trash_with_raw": (
@@ -914,6 +921,12 @@ TRANSLATIONS = {
         "copy_preview_title": "コピープレビュー",
         "copy_preview_unavailable": "プレビューできません",
         "remove_tag": "タグを削除",
+        "similar": "前後の類似写真を強調",
+        "bright": "明るさ ≥",
+        "analyzing": "解析中…",
+        "raw_only": "RAWだけ削除",
+        "no_raw": "選択したJPEGに対応するRAWを一意に特定できません。",
+        "keep_jpeg": "JPEGは残します。対象外・候補不明の {skipped} 件はスキップします。",
         "delete_files": "ファイルを削除",
         "delete_files_confirm_trash": "選択中の {count} 件のファイルをゴミ箱に移動しますか?",
         "delete_files_confirm_trash_with_raw": (
@@ -2321,6 +2334,10 @@ class MainWindow(QMainWindow):
             self._finish_bulk_tags, Qt.ConnectionType.QueuedConnection
         )
         self.thumbnail_executor = ThreadPoolExecutor(max_workers=THUMBNAIL_WORKER_COUNT)
+        self.samples: dict[Path, Sample | None] = {}
+        self.analysis_cancel = Event()
+        self.analysis_future: Future | None = None
+        self.analysis_timer = self._thumbnail_timer(100, self._collect_analysis)
         self.images: list[ImageFile] = []
         self.file_items_by_path: dict[str, QListWidgetItem] = {}
         self.include_filter_tag_ids: list[str] = []
@@ -2493,6 +2510,18 @@ class MainWindow(QMainWindow):
         )
         self.clear_all_filter_button = QPushButton()
         self.clear_all_filter_button.clicked.connect(self._clear_all_filter_tags)
+        self.similar_checkbox = QCheckBox()
+        self.bright_checkbox = QCheckBox()
+        self.brightness = NoWheelSpinBox()
+        self.brightness.setRange(0, 255)
+        self.brightness.setValue(160)
+        self.brightness.setKeyboardTracking(False)
+        self.brightness.setEnabled(False)
+        self.analysis_label = QLabel()
+        self.bright_checkbox.toggled.connect(self.brightness.setEnabled)
+        self.bright_checkbox.toggled.connect(self._change_analysis)
+        self.similar_checkbox.toggled.connect(self._change_analysis)
+        self.brightness.valueChanged.connect(self._apply_brightness)
         self.raw_developed_filter_checkbox = QCheckBox()
         self.raw_developed_filter_checkbox.toggled.connect(
             self._toggle_raw_developed_filter
@@ -2706,6 +2735,13 @@ class MainWindow(QMainWindow):
         structure_filter_row.addStretch(1)
         filter_layout.addLayout(structure_filter_row)
 
+        analysis_row = QHBoxLayout()
+        analysis_row.addWidget(self.similar_checkbox)
+        analysis_row.addWidget(self.bright_checkbox)
+        analysis_row.addWidget(self.brightness)
+        analysis_row.addWidget(self.analysis_label)
+        analysis_row.addStretch()
+        filter_layout.addLayout(analysis_row)
         file_layout.addWidget(filter_panel)
         file_layout.addWidget(self.file_list, 1)
 
@@ -2956,6 +2992,8 @@ class MainWindow(QMainWindow):
         self.include_posted_filter_checkbox.setText(self._tr("posted"))
         self.exclude_favorite_filter_checkbox.setText(self._tr("favorite"))
         self.exclude_posted_filter_checkbox.setText(self._tr("posted"))
+        self.similar_checkbox.setText(self._tr("similar"))
+        self.bright_checkbox.setText(self._tr("bright"))
         self.raw_developed_filter_checkbox.setText(
             self._tr("show_raw_developed_photos")
         )
@@ -3234,6 +3272,9 @@ class MainWindow(QMainWindow):
             )
         )
         if copy_image is not None:
+            raw_action = menu.addAction(self._tr("raw_only"))
+            raw_action.setEnabled(any(i.path.suffix.lower() in {".jpg", ".jpeg"} for i in images))
+            raw_action.triggered.connect(lambda: self._delete_raw_only(images))
             delete_action = menu.addAction(self._tr("delete_files"))
             delete_action.setEnabled(bool(images))
             delete_action.triggered.connect(
@@ -3294,6 +3335,41 @@ class MainWindow(QMainWindow):
 
     def _images_have_assigned_tags(self, images: list[ImageFile]) -> bool:
         return any(self.tag_store.image_tag_ids(image.path) for image in images)
+
+    def _delete_raw_only(self, images: list[ImageFile]) -> None:
+        targets = raw_targets(images)
+        title = self._tr("raw_only")
+        if not targets:
+            QMessageBox.information(self, title, self._tr("no_raw"))
+            return
+        mode = self.settings.file_delete_mode()
+        permanent = mode == FILE_DELETE_MODE_PERMANENT
+        key = "delete_files_confirm_permanent" if permanent else "delete_files_confirm_trash"
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle(title)
+        dialog.setTextFormat(Qt.PlainText)
+        dialog.setText(self._tr("keep_jpeg", skipped=len(images) - len(targets))
+                       + "\n" + self._tr(key, count=len(targets)))
+        dialog.setInformativeText("\n".join(map(str, list(targets)[:5])))
+        if len(targets) > 5:
+            dialog.setDetailedText("\n".join(map(str, targets)))
+        dialog.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        dialog.setDefaultButton(QMessageBox.No)
+        if dialog.exec() != QMessageBox.Yes:
+            return
+        count = 0
+        for raw, jpeg in targets.items():
+            try:
+                if not jpeg.is_file():
+                    raise FileNotFoundError(str(jpeg))
+                self._delete_image_file(raw, mode)
+                count += 1
+            except OSError as exc:
+                QMessageBox.warning(self, title, self._tr("delete_files_failed", name=raw.name, error=exc))
+        self.raw_developed_filter_cache.clear()
+        self._apply_tag_filters()
+        key = "deleted_files_permanent" if permanent else "deleted_files_trash"
+        self.status.setText(self._tr(key, count=count))
 
     def _delete_selected_images(self) -> None:
         images = self._selected_images()
@@ -3472,6 +3548,8 @@ class MainWindow(QMainWindow):
         # Existing workers may finish a disk write but cannot publish old icons.
         # Keep their slots accounted for until they actually finish.
         self.thumbnail_ignored_futures.update(self.thumbnail_futures)
+        self._stop_analysis()
+        self.samples.clear()
         self.images.clear()
         self.file_list.clear()
         self.file_list.reset_range_selection_anchor()
@@ -3508,6 +3586,7 @@ class MainWindow(QMainWindow):
         finally:
             self.file_list.setUpdatesEnabled(True)
 
+        self._start_analysis()
         # The tag panel is refreshed once while the previous folder is being
         # cleared, which caches an empty related-tag result. Invalidate that
         # result after the new folder's images are available so the following
@@ -3864,6 +3943,44 @@ class MainWindow(QMainWindow):
         self.file_list.addItem(item)
         self.file_items_by_path[str(image.path)] = item
 
+    def _stop_analysis(self) -> None:
+        self.analysis_cancel.set()
+        self.analysis_timer.stop()
+        self.analysis_future = None
+        self.analysis_label.clear()
+
+    def _start_analysis(self) -> None:
+        if not (self.bright_checkbox.isChecked() or self.similar_checkbox.isChecked()):
+            self._stop_analysis()
+            return
+        if self.analysis_future is not None:
+            return
+        paths = [image.path for image in self.images if image.path not in self.samples]
+        if paths:
+            self.analysis_cancel = Event()
+            self.analysis_label.setText(self._tr("analyzing"))
+            self.analysis_future = self.thumbnail_executor.submit(analyze, paths, self.analysis_cancel)
+            self.analysis_timer.start()
+
+    def _collect_analysis(self) -> None:
+        future = self.analysis_future
+        if future is None:
+            return
+        if not future.done():
+            self.analysis_timer.start()
+            return
+        self._stop_analysis()
+        self.samples.update(future.result())
+        self._apply_tag_filters()
+
+    def _change_analysis(self) -> None:
+        self._start_analysis()
+        self._refresh_filter_chips()
+        self._apply_tag_filters()
+
+    def _apply_brightness(self) -> None:
+        self._apply_tag_filters()
+
     def _apply_tag_filters(self, preserve_selection: bool = True) -> None:
         current = self._current_image()
         current_path = (
@@ -3886,6 +4003,14 @@ class MainWindow(QMainWindow):
                     self._add_file_list_item(image)
         finally:
             self.file_list.setUpdatesEnabled(True)
+
+        if self.similar_checkbox.isChecked():
+            paths = [image.path for image in self.images if str(image.path) in self.file_items_by_path]
+            for path in similar_neighbors(paths, self.samples):
+                item = self.file_items_by_path[str(path)]
+                item.setBackground(QColor("#ffdf80"))
+                item.setText("≈ " + item.text())
+                item.setForeground(QColor("#252018"))
 
         restored_current_item: QListWidgetItem | None = None
         for path in selected_paths:
@@ -3915,6 +4040,10 @@ class MainWindow(QMainWindow):
         self._schedule_visible_thumbnail_priority()
 
     def _image_matches_tag_filters(self, image: ImageFile) -> bool:
+        if self.bright_checkbox.isChecked():
+            sample = self.samples.get(image.path)
+            if sample is None or sample.brightness < self.brightness.value():
+                return False
         if (
             self.raw_developed_filter_checkbox.isChecked()
             and not self._image_has_developed_raw(image)
@@ -4387,6 +4516,7 @@ class MainWindow(QMainWindow):
             or self.exclude_filter_statuses
             or self.include_filter_tag_ids
             or self.exclude_filter_tag_ids
+            or self.bright_checkbox.isChecked()
             or self.raw_developed_filter_checkbox.isChecked()
             or self.ignore_folder_structure_filter_checkbox.isChecked()
         )
@@ -5034,6 +5164,9 @@ class MainWindow(QMainWindow):
 
         self.thumbnail_icon_cache.clear()
         self._invalidate_thumbnail(path)
+        self.samples.pop(path, None)
+        self._stop_analysis()
+        self._start_analysis()
         self._refresh_image_item_icon(image)
         if self._current_image() == image:
             self.preview.set_image(image.path)
@@ -5201,6 +5334,7 @@ class MainWindow(QMainWindow):
             or bool(self.exclude_filter_tag_ids)
             or bool(self.include_filter_statuses)
             or bool(self.exclude_filter_statuses)
+            or self.bright_checkbox.isChecked()
             or self.raw_developed_filter_checkbox.isChecked()
             or self.ignore_folder_structure_filter_checkbox.isChecked()
         )
@@ -5347,11 +5481,14 @@ class MainWindow(QMainWindow):
         self.include_filter_tag_ids.clear()
         self.exclude_filter_tag_ids.clear()
         for checkbox in (
+            self.bright_checkbox,
             self.raw_developed_filter_checkbox,
             self.ignore_folder_structure_filter_checkbox,
         ):
             with QSignalBlocker(checkbox):
                 checkbox.setChecked(False)
+        self.brightness.setEnabled(False)
+        self._start_analysis()
         self._refresh_status_filter_controls()
         self._refresh_filter_chips()
         if scope_changed:
@@ -6444,6 +6581,7 @@ class MainWindow(QMainWindow):
             if not window.close():
                 event.ignore()
                 return
+        self._stop_analysis()
         self.thumbnail_closing = True
         self.bulk_tag_executor.shutdown(wait=False, cancel_futures=True)
         self._save_window_layout()

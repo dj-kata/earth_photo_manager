@@ -267,6 +267,7 @@ class RawDevelopmentTests(unittest.TestCase):
 
     def test_export_refresh_keeps_the_current_selection_and_preview(self):
         view = Mock(spec=MainWindow)
+        view.samples = {self.source: None}
         original = ImageFile(self.source, self.root)
         other = ImageFile(self.root / "other.jpg", self.root)
         view.images = [original, other]
@@ -275,6 +276,7 @@ class RawDevelopmentTests(unittest.TestCase):
         view.preview = Mock()
         view._current_image.return_value = other
         MainWindow._on_raw_developed(view, self.source)
+        self.assertNotIn(self.source, view.samples)
         view._refresh_image_item_icon.assert_called_once_with(original)
         view.preview.set_image.assert_not_called()
         MainWindow._on_raw_developed(view, self.root / "photo_developed.jpg")
