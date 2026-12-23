@@ -4156,7 +4156,6 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _highlight_item(item: QListWidgetItem) -> None:
-        item.setBackground(QColor("#ffdf80"))
         item.setText("≈ " + item.text())
         item.setForeground(QColor("#b00020"))
         font = item.font()
