@@ -365,7 +365,7 @@ function guard() {
   history.replaceState({depth:-1},'')
   history.pushState({depth:0,guarded:true},'')
 }
-document.addEventListener('click',guard,{capture:true,once:true})
+document.addEventListener('click',guard,{capture:true})
 $('#again').onclick = () => preview(level.photos[index],1)
 $('#retry').onclick = () => level.advance ? show(index+1) : load()
 stage.ontouchstart = e => { start = e.touches.length === 1 ? e.touches[0] : null }

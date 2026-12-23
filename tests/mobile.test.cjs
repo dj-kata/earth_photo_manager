@@ -291,3 +291,66 @@ test('no guard before interaction and no reopening after back at page boundary',
   await pending.reply()
   assert.equal(await pending.page.isVisible('dialog'),false)
 })
+
+// Returning to the top must not permanently consume its one-entry guard.
+test('top guard re-arms on each visit without growing history', async t=>{
+  const page = await gallery(t)
+  let maxLength
+  const depth = async n => page.waitForFunction(n=>document.querySelectorAll('nav button').length===n,n)
+  for (let i=0; i<4; i++) {
+    await child(page)
+    // Alternate browser history and breadcrumb navigation to the top.
+    if (i%2) {
+      await page.locator('nav button').first().tap()
+    } else {
+      await page.goBack()
+      await depth(2)
+      await page.goBack()
+    }
+    await depth(1)
+    assert.deepEqual(await page.evaluate(()=>history.state),{depth:0,guarded:true})
+    const length = await page.evaluate(()=>history.length)
+    if (i===0) maxLength = length
+    assert.equal(length,maxLength)
+    await page.goBack()
+    assert.equal(page.url(),'http://gallery/session/')
+    await depth(1)
+    assert.deepEqual(await page.evaluate(()=>history.state),{depth:-1})
+    assert.equal(await page.evaluate(()=>history.length),maxLength)
+  }
+  // A second consecutive back without a new interaction still leaves.
+  await page.goBack()
+  assert.equal(page.url(),'http://gallery/before')
+})
+
+test('viewer history stays intact after re-arming the top guard', async t=>{
+  const page = await gallery(t)
+  await child(page)
+  await page.locator('nav button').first().tap()
+  await page.waitForFunction(()=>document.querySelectorAll('nav button').length===1)
+  await page.goBack()
+  assert.deepEqual(await page.evaluate(()=>history.state),{depth:-1})
+  await child(page)
+  await page.tap('#grid button:first-child')
+  await page.tap('#next')
+  await page.waitForFunction(()=>document.querySelector('#caption').textContent==='2.jpg')
+  const length = await page.evaluate(()=>history.length)
+  assert.deepEqual(await page.evaluate(()=>history.state),{depth:2,view:true})
+  await page.goBack()
+  await page.waitForSelector('dialog',{state:'hidden'})
+  await page.goForward()
+  await page.waitForSelector('dialog')
+  assert.equal(await page.textContent('#caption'),'2.jpg')
+  await page.tap('#close')
+  await page.waitForSelector('dialog',{state:'hidden'})
+  assert.deepEqual(await page.evaluate(()=>history.state),{depth:2})
+  assert.equal(await page.evaluate(()=>history.length),length)
+  await page.goBack()
+  await page.waitForFunction(()=>document.querySelectorAll('nav button').length===2)
+  await page.goBack()
+  await page.waitForFunction(()=>document.querySelectorAll('nav button').length===1)
+  await page.goBack()
+  assert.equal(page.url(),'http://gallery/session/')
+  await page.goBack()
+  assert.equal(page.url(),'http://gallery/before')
+})
