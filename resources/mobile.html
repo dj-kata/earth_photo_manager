@@ -35,6 +35,7 @@ body:has(dialog[open]) {overflow:hidden}
 <dialog>
 <button id="close">閉じる</button>
 <img id="photo" alt="写真を表示できません">
+<div id="failure" role="alert" hidden>続きの読み込みに失敗しました。<button id="retry">再試行</button></div>
 <footer><button id="prev">前へ</button><span id="caption"></span><button id="next">次へ</button></footer>
 </dialog>
 <script>
@@ -42,7 +43,8 @@ const $ = selector => document.querySelector(selector)
 const viewer = $('dialog'), photo = $('#photo'), more = $('#more')
 const message = $('[role=status]')
 let trail = [{id:'roots', name:'写真置き場'}], photos = [], index = 0
-let offset = 0, loading = false, generation = 0
+let offset = 0, generation = 0, display = 0
+let pending = null, hasMore = true, failed = false, requested = null
 
 function button(parent, name, action) {
   const node = document.createElement('button')
@@ -54,7 +56,10 @@ function button(parent, name, action) {
 
 function openFolder(path) {
   generation++
-  loading = false
+  invalidate()
+  pending = null
+  hasMore = true
+  failed = false
   trail = path
   photos = []
   offset = 0
@@ -67,12 +72,31 @@ function openFolder(path) {
   load()
 }
 
-async function load() {
-  if (loading) return
+function controls() {
+  more.hidden = !hasMore || !!pending
+  more.textContent = failed ? '再試行' : '続きを表示'
+  message.textContent = failed ? '読み込めません。PCの共有状態を確認してください。'
+    : pending ? '読み込み中…' : offset ? '' : '表示できる項目がありません'
+  $('#failure').hidden = !failed
+  $('#prev').disabled = index === 0
+  $('#next').disabled = index+1 >= photos.length && !hasMore
+}
+
+function load() {
+  if (pending) return pending
+  if (!hasMore) return Promise.resolve(false)
   const current = generation
-  loading = true
-  more.hidden = true
-  message.textContent = '読み込み中…'
+  failed = false
+  pending = fetchPage(current).finally(() => {
+    if (current !== generation) return
+    pending = null
+    controls()
+  })
+  controls()
+  return pending
+}
+
+async function fetchPage(current) {
   try {
     const response = await fetch('list/'+trail.at(-1).id+'/'+offset)
     if (!response.ok) throw Error()
@@ -92,33 +116,36 @@ async function load() {
       }
     }
     offset += page.items.length
-    message.textContent = offset ? '' : '表示できる項目がありません'
-    more.hidden = !page.more
-    more.textContent = '続きを表示'
-    if (viewer.open) $('#next').disabled = index+1 >= photos.length && more.hidden
+    hasMore = page.more
+    return true
   } catch {
-    if (current !== generation) return
-    message.textContent = '読み込めません。PCの共有状態を確認してください。'
-    more.textContent = '再試行'
-    more.hidden = false
-  } finally {
-    if (current === generation) loading = false
+    if (current === generation) failed = true
+    return false
   }
 }
 
+function invalidate() {
+  display++
+  requested = null
+}
+
 async function show(i) {
-  if (i === photos.length && !more.hidden) {
-    await load()
-    if (!viewer.open) return
+  if (i < 0) return
+  const ticket = ++display
+  requested = i
+  if (i === photos.length && hasMore) {
+    if (!await load() || ticket !== display || !viewer.open) return
   }
+  requested = null
   if (!photos[i]) return
   index = i
   photo.src = 'preview/'+photos[i].id
   $('#caption').textContent = photos[i].name
-  $('#prev').disabled = !i
-  $('#next').disabled = i+1 >= photos.length && more.hidden
+  controls()
   if (!viewer.open) viewer.showModal()
 }
+
+$('#retry').onclick = () => requested === null ? load() : show(requested)
 
 let start
 photo.ontouchstart = e => { start = e.touches.length === 1 ? e.touches[0] : null }
@@ -131,12 +158,17 @@ photo.ontouchend = e => {
 }
 $('#prev').onclick = () => show(index-1)
 $('#next').onclick = () => show(index+1)
-$('#close').onclick = () => viewer.close()
-viewer.onclose = () => photo.removeAttribute('src')
+$('#close').onclick = () => { invalidate(); viewer.close() }
+viewer.oncancel = invalidate
+viewer.onclose = () => {
+  if (viewer.open) return
+  invalidate()
+  photo.removeAttribute('src')
+}
 $('#size').onchange = e => $('#grid').style.setProperty('--size',e.target.value)
 more.onclick = load
 new IntersectionObserver(entries => {
-  if (entries[0].isIntersecting && more.textContent !== '再試行') load()
+  if (entries[0].isIntersecting && !failed && hasMore) load()
 }, {rootMargin:'400px'}).observe(more)
 openFolder(trail)
 </script>

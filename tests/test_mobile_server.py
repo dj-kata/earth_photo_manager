@@ -1,6 +1,9 @@
 import json
+import socket
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
 from ipaddress import IPv4Interface
 from pathlib import Path
 from urllib.error import HTTPError
@@ -8,6 +11,7 @@ from urllib.request import ProxyHandler, build_opener
 
 from PySide6.QtGui import QImage
 
+from src import thumbnail_cache
 from src.mobile_server import Gallery, MobileServer, PAGE
 from src.thumbnail_cache import make_thumbnail_path
 
@@ -55,7 +59,8 @@ class MobileServerTests(unittest.TestCase):
         self.assertEqual(self.listing(page["items"][0]["id"])["items"], [])
         self.assertEqual(len(self.listing(self.key, PAGE)["items"]), 1)
 
-    def test_preview_and_cached_thumbnail(self):
+    @patch("src.thumbnail_cache._save_windows_shell_thumbnail", return_value=False)
+    def test_preview_and_cached_thumbnail(self, _shell):
         path = self.root / "a.jpg"
         image = QImage(2400, 1200, QImage.Format.Format_RGB32)
         image.fill(0xff008800)
@@ -64,10 +69,105 @@ class MobileServerTests(unittest.TestCase):
         preview = QImage.fromData(self.get("preview/" + key))
         self.assertEqual((preview.width(), preview.height()), (1280, 640))
         self.assertEqual(QImage.fromData(self.get("thumb/" + key)).width(), 320)
-        cached = make_thumbnail_path(self.cache, path, path.stat(), 240, 180)
+        with patch("src.thumbnail_cache.create_thumbnail_file") as generate:
+            self.assertEqual(QImage.fromData(self.get("thumb/" + key)).width(), 320)
+            generate.assert_not_called()
+
+    def test_existing_cache_priority(self):
+        path = self.root / "medium.jpg"
+        image = QImage(640, 320, QImage.Format.Format_RGB32)
+        image.fill(0xff008800)
+        self.assertTrue(image.save(str(path)))
+        key = self.listing(self.key)["items"][0]["id"]
+        for width in (160, 240, 320):
+            cached = make_thumbnail_path(self.cache, path, path.stat(), width, width*3//4)
+            cached.parent.mkdir(parents=True, exist_ok=True)
+            self.assertTrue(image.scaled(width, width//2).save(str(cached)))
+            self.assertEqual(QImage.fromData(self.get("thumb/" + key)).width(), width)
+
+    @patch("src.thumbnail_cache._save_windows_shell_thumbnail", return_value=False)
+    def test_concurrent_cache_repair_update_and_restart(self, _shell):
+        path = self.root / "concurrent.png"
+        image = QImage(640, 320, QImage.Format.Format_RGB32)
+        image.fill(0xff008800)
+        self.assertTrue(image.save(str(path)))
+        key = self.listing(self.key)["items"][0]["id"]
+        cached = make_thumbnail_path(self.cache, path, path.stat(), 320, 240)
         cached.parent.mkdir(parents=True)
-        self.assertTrue(image.scaled(240, 120).save(str(cached)))
-        self.assertEqual(QImage.fromData(self.get("thumb/" + key)).width(), 240)
+        cached.write_bytes(b"broken")
+        with patch.object(thumbnail_cache, "read_original", wraps=thumbnail_cache.read_original) as read:
+            with ThreadPoolExecutor(6) as pool:
+                results = list(pool.map(lambda _: self.gallery.image(key, True), range(12)))
+            self.assertEqual(read.call_count, 1)
+            self.assertEqual(set(results), {cached.read_bytes()})
+            read.reset_mock()
+            other = Gallery([self.root], self.cache, 1920)
+            new_key = other.item(self.root, path, False)["id"]
+            self.assertEqual(other.image(new_key, True), results[0])
+            read.assert_not_called()
+            self.assertTrue(image.scaled(80, 80).save(str(path)))
+            self.assertEqual(QImage.fromData(other.image(new_key, True)).width(), 80)
+            self.assertEqual(read.call_count, 1)
+
+    def test_pc_generation_and_cache_deletion(self):
+        path = self.root / "shared.png"
+        image = QImage(600, 300, QImage.Format.Format_RGB32)
+        image.fill(0xff112233)
+        self.assertTrue(image.save(str(path)))
+        key = self.listing(self.key)["items"][0]["id"]
+        target = make_thumbnail_path(self.cache, path, path.stat(), 320, 240)
+
+        def pc_update():
+            with thumbnail_cache.thumbnail_lock(path):
+                target.unlink(missing_ok=True)
+                thumbnail_cache.load_thumbnail_for_display(
+                    path, self.cache, 320, 240, decode=True,
+                )
+
+        with ThreadPoolExecutor(4) as pool:
+            updates = []
+            reads = []
+            for _ in range(6):
+                updates.append(pool.submit(pc_update))
+                reads.append(pool.submit(self.gallery.image, key, True))
+            for update in updates:
+                update.result()
+            for read in reads:
+                self.assertFalse(QImage.fromData(read.result()).isNull())
+        self.assertEqual(list(target.parent.iterdir()), [target])
+
+    def test_cache_write_failure(self):
+        path = self.root / "sample.png"
+        image = QImage(600, 300, QImage.Format.Format_RGB32)
+        image.fill(0xff112233)
+        self.assertTrue(image.save(str(path)))
+        self.cache.touch()
+        key = self.listing(self.key)["items"][0]["id"]
+        self.assertEqual(QImage.fromData(self.gallery.image(key, True)).width(), 320)
+        self.assertEqual(list(self.root.iterdir()), [path])
+
+    def test_stateless_ids_across_clients(self):
+        image = QImage(80, 80, QImage.Format.Format_RGB32)
+        for i in range(5):
+            folder = self.root / str(i)
+            folder.mkdir()
+            image.fill(0xff008800 + i)
+            self.assertTrue(image.save(str(folder / "same.png")))
+        folders = self.listing(self.key)["items"]
+        first = self.listing(folders[0]["id"])["items"][0]["id"]
+        second = build_opener(ProxyHandler({}))
+        for folder in folders[1:]:
+            with second.open(self.server.url + "list/" + folder["id"] + "/0") as response:
+                item = json.load(response)["items"][0]
+                self.assertNotEqual(first, item["id"])
+        self.assertEqual(self.gallery.lookup(first)[1], self.root / "0" / "same.png")
+        self.assertFalse(QImage.fromData(self.get("preview/" + first)).isNull())
+        self.assertEqual(self.listing(folders[0]["id"])["items"][0]["id"], first)
+        self.assertFalse(any(isinstance(v, dict) for v in vars(self.gallery).values()))
+        with self.assertRaises(ValueError):
+            Gallery([self.root], self.cache, 1280).lookup(first)
+        with self.assertRaises(ValueError):
+            self.gallery.lookup(("A" if first[0] != "A" else "B") + first[1:])
 
     def test_replaced_directory_is_rejected(self):
         folder = self.root / "folder"
@@ -81,3 +181,24 @@ class MobileServerTests(unittest.TestCase):
         self.assertEqual(self.listing(self.key)["items"], [])
         with self.assertRaises(HTTPError):
             self.listing(key)
+
+    def test_immediate_restart(self):
+        interface = self.server.interface
+        port = self.server.server_port
+        for edge in (1280, 1920, 3840):
+            old = self.server.url
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as client:
+                client.sendall(f"GET /{self.server.token}/ HTTP/1.0\r\n\r\n".encode())
+                self.assertIn(b"200 OK", client.recv(1024))
+                while client.recv(4096):
+                    pass
+            self.server.stop()
+            self.server = MobileServer(interface, port, Gallery([self.root], self.cache, edge))
+            self.addCleanup(self.server.stop)
+            self.assertNotEqual(old, self.server.url)
+            with self.assertRaises(HTTPError) as error:
+                self.client.open(old)
+            self.assertEqual(error.exception.code, 404)
+            self.assertIn(b"Earth Photo Manager", self.get(""))
+            with self.assertRaises(OSError):
+                MobileServer(interface, port, self.gallery)

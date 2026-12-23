@@ -1,6 +1,8 @@
 """Read-only, session-scoped photo sharing on one LAN interface."""
 from __future__ import annotations
 
+import base64
+import hmac
 import json
 import os
 import secrets
@@ -16,7 +18,7 @@ from PySide6.QtGui import QImageReader
 from src.app_paths import resource_path
 from src.models import IMAGE_EXTENSIONS
 from src.settings import THUMBNAIL_SIZES
-from src.thumbnail_cache import make_thumbnail_path
+from src.thumbnail_cache import mobile_thumbnail
 from src.thumbnail_storage import _is_link
 
 LAN = tuple(map(IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
@@ -45,24 +47,28 @@ class Gallery:
         self.roots = tuple(roots)
         self.cache = cache
         self.edge = edge
-        self.paths = {}
-        self.ids = {}
+        self.secret = secrets.token_bytes(32)
         self.last_directory = None
-        self.lock = threading.Lock()
         self.decode = threading.Semaphore(2)
 
     def item(self, root, path, folder):
-        with self.lock:
-            key = self.ids.get((root, path))
-            if key is None:
-                key = secrets.token_hex(12)
-                self.ids[root, path] = key
-                self.paths[key] = (root, path)
-        return dict(id=key, name=path.name or path.anchor, folder=folder)
+        # Stateless IDs contain only the root index and relative components.
+        # They remain usable after another client replaces last_directory.
+        index = self.roots.index(root)
+        payload = json.dumps([index, *path.relative_to(root).parts],
+                             ensure_ascii=False).encode("utf8", "surrogatepass")
+        signature = hmac.digest(self.secret, payload, "sha256")
+        key = base64.urlsafe_b64encode(signature + payload).decode("ascii")
+        return dict(id=key, name=path.name or f"Root {index+1}", folder=folder)
 
     def lookup(self, key):
-        with self.lock:
-            root, path = self.paths[key]
+        raw = base64.b64decode(key, altchars=b"-_", validate=True)
+        signature, payload = raw[:32], raw[32:]
+        if not secrets.compare_digest(signature, hmac.digest(self.secret, payload, "sha256")):
+            raise ValueError
+        index, *parts = json.loads(payload)
+        root = self.roots[index]
+        path = root.joinpath(*parts)
         # Only server-enumerated paths are accepted. Recheck after renames.
         current = root
         if _is_link(root.lstat()):
@@ -115,14 +121,9 @@ class Gallery:
             raise ValueError
         with self.decode:
             if thumb:
-                info = path.stat()
-                for size in reversed(THUMBNAIL_SIZES.values()):
-                    cached = make_thumbnail_path(self.cache, path, info, *size)
-                    if cached.is_file() and cached.resolve().is_relative_to(self.cache.resolve()):
-                        try:
-                            return jpeg(cached, QSize(*size))
-                        except ValueError:
-                            continue
+                cached = mobile_thumbnail(path, self.cache)
+                if cached is not None:
+                    return cached
                 return jpeg(path, QSize(320, 240))
             return jpeg(path, QSize(self.edge, self.edge))
 
@@ -169,7 +170,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class MobileServer(HTTPServer):
-    allow_reuse_address = False
+    # POSIX permits rebinding after TIME_WAIT. Windows SO_REUSEADDR can
+    # also steal an active listener, so retain exclusive default binding there.
+    allow_reuse_address = os.name == "posix"
 
     def __init__(self, interface: IPv4Interface, port, gallery):
         self.interface = interface

@@ -206,6 +206,8 @@ TRANSLATIONS = {
         "tag": "Tag",
         "language": "Language",
         "help": "Help",
+        "mobile": "Mobile gallery",
+        "mobile_active": "● Mobile sharing active",
         "settings": "Settings",
         "exit": "Exit",
         "preview_window": "Preview Window",
@@ -590,6 +592,8 @@ TRANSLATIONS = {
         "tag": "タグ",
         "language": "言語",
         "help": "ヘルプ",
+        "mobile": "スマホで閲覧",
+        "mobile_active": "● スマホ共有中",
         "settings": "設定",
         "exit": "終了",
         "preview_window": "プレビューウィンドウ",
@@ -2804,7 +2808,13 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.addWidget(self.main_splitter)
-        layout.addWidget(self.status)
+        status_row = QHBoxLayout()
+        status_row.addWidget(self.status, 1)
+        self.mobile_indicator = QPushButton()
+        self.mobile_indicator.clicked.connect(self.mobile_dialog.exec)
+        self.mobile_dialog.sharing_changed.connect(self._refresh_mobile_status)
+        status_row.addWidget(self.mobile_indicator)
+        layout.addLayout(status_row)
         self.setCentralWidget(root)
         self._reload_add_tag_combo()
         self._reload_filter_tag_combos()
@@ -2829,7 +2839,7 @@ class MainWindow(QMainWindow):
         self.settings_action.triggered.connect(self.open_settings)
         self.file_menu.addAction(self.settings_action)
         self.mobile_dialog = MobileDialog(self)
-        self.mobile_action = self.file_menu.addAction("スマホで閲覧 / Mobile gallery")
+        self.mobile_action = self.file_menu.addAction(self._tr("mobile"))
         self.mobile_action.triggered.connect(self.mobile_dialog.exec)
         self.file_menu.addSeparator()
         self.exit_action = QAction(self)
@@ -3002,7 +3012,15 @@ class MainWindow(QMainWindow):
         else:
             self.status.setText(self._tr("add_root_prompt"))
 
+    def _refresh_mobile_status(self) -> None:
+        active = self.mobile_dialog.server is not None
+        self.mobile_action.setText(self._tr("mobile_active" if active else "mobile"))
+        self.mobile_indicator.setText(self._tr("mobile_active"))
+        self.mobile_indicator.setVisible(active)
+        self.mobile_dialog.setWindowTitle(self._tr("mobile"))
+
     def _retranslate_ui(self) -> None:
+        self._refresh_mobile_status()
         self.setWindowTitle(self._tr("app_title"))
         self.file_menu.setTitle(self._tr("file"))
         self.view_menu.setTitle(self._tr("view"))
@@ -4821,6 +4839,7 @@ class MainWindow(QMainWindow):
                 cancelled=cancelled,
             )
 
+        self.mobile_dialog.stop()
         self.thumbnail_cache_changing = True
         try:
             future = self.thumbnail_executor.submit(transfer)

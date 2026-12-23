@@ -1,7 +1,7 @@
 from ipaddress import IPv4Interface
 
 import segno
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtNetwork import QNetworkInterface
 from PySide6.QtWidgets import (
@@ -33,6 +33,8 @@ def qr_pixmap(url):
 
 
 class MobileDialog(QDialog):
+    sharing_changed = Signal()
+
     def __init__(self, parent):
         super().__init__(parent)
         self.server = None
@@ -99,13 +101,13 @@ class MobileDialog(QDialog):
                 QMessageBox.warning(self, "共有を開始できません", str(exc))
                 return
             parent.settings.set_mobile_options(port, edge)
-            parent.mobile_action.setText("● 共有中 / Stop sharing…")
+            self.sharing_changed.emit()
         self.refresh()
 
     def stop(self):
         if self.server:
             self.server.stop()
             self.server = None
-            self.parent().mobile_action.setText(self.windowTitle())
+            self.sharing_changed.emit()
             self.qr.clear()
             self.url.clear()
