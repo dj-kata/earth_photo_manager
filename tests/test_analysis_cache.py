@@ -201,3 +201,57 @@ class AnalysisCacheTests(unittest.TestCase):
             self.assertIsNone(self.analyze())
         self.assertLess(self.analyze().brightness, 1)
         self.assertEqual(self.profile.counts["persistent_hits"], 0)
+
+    def check_replacement(self, suffix, forget=False):
+        self.path = self.root / ("same" + suffix)
+        self.save("white")
+        original = self.path.stat()
+        self.generate()
+        if forget:
+            self.assertEqual(self.analyze().brightness, 255)
+            cache.forget_samples({self.path})
+        else:
+            self.assertFalse(cache.cache_path().exists())
+        self.path.rename(self.path.with_name("previous" + suffix))
+        self.save("black")
+        os.utime(self.path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        self.assertEqual(self.path.stat().st_size, original.st_size)
+        self.assertEqual(self.path.stat().st_mtime_ns, original.st_mtime_ns)
+        self.assertEqual(self.analyze().brightness, 0)
+        self.cache = thumbs.ThumbnailCache(QSize(160, 120))
+        self.assertEqual(self.analyze().brightness, 0)
+        self.assertEqual(self.profile.counts["persistent_hits"], 1)
+
+    def test_display_only_jpeg_replacement(self):
+        self.check_replacement(".jpg")
+
+    def test_display_only_bmp_replacement(self):
+        self.check_replacement(".bmp")
+
+    def test_replacement_after_forget(self):
+        self.check_replacement(".jpg", forget=True)
+
+    def test_legacy_thumbnail_stays_provisional(self):
+        jpeg = self.generate()
+        old = thumbs.make_thumbnail_path(
+            self.cache.cache_dir, self.path, self.path.stat(), 160, 120, legacy=True,
+        )
+        self.assertNotEqual(jpeg, old)
+        old.parent.mkdir(parents=True, exist_ok=True)
+        jpeg.rename(old)
+        self.assertEqual(self.generate(), old)
+        for _ in range(2):
+            self.assertIsNotNone(self.analyze())
+            self.assertEqual(self.profile.counts["original_decodes"], 0)
+            self.assertEqual(self.profile.counts["legacy_hits"], 1)
+            self.assertEqual(self.profile.counts["persistent_hits"], 0)
+        with closing(sqlite3.connect(cache.cache_path())) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM samples").fetchone()[0], 0)
+
+    def test_old_analysis_cannot_mask_new_source(self):
+        with patch.object(cache, "VERSION", 1):
+            previous = self.analyze()
+        with closing(sqlite3.connect(cache.cache_path())) as db, db:
+            db.execute("UPDATE samples SET brightness=255.0, checksum=?",
+                       (cache._checksum(previous.pixels, 255.0),))
+        self.assertLess(self.analyze().brightness, 100)

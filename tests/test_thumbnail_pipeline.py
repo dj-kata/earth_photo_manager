@@ -10,9 +10,9 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QSize, QTimer
-from PySide6.QtGui import QColor, QImage
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QImage, QPalette
+from PySide6.QtWidgets import QApplication, QStyleOptionViewItem
 
 from src import app_paths, main_window
 from src.settings import AppSettings, THUMBNAIL_GENERATION_FOLDER, THUMBNAIL_GENERATION_VISIBLE
@@ -185,6 +185,90 @@ class ThumbnailPipelineTests(unittest.TestCase):
         self.assertEqual(set(w.samples), set(new.iterdir()))
         self.assertEqual(w.file_list.count(), 2)
         self.assertFalse(w.analysis_label.text())
+
+    def check_second_feature(self, similarity_first):
+        from src import analysis_cache
+        album = self.album("switch", 2)
+        first, second = sorted(album.iterdir())
+        self.image("#969696").save(str(first))
+        self.image("white").save(str(second))
+        w = self.window
+        w.load_folder_images(album)
+        start, finish = w.similar_checkbox, w.bright_checkbox
+        if not similarity_first:
+            start, finish = finish, start
+        start.setChecked(True)
+        self.wait_for(lambda: w.analysis_future is None)
+        self.assertEqual(w.samples[first].brightness, 150)
+        previous = w.samples[second]
+        w.file_list.setCurrentItem(w.file_items_by_path[str(second)])
+        self.image("white").save(str(first))
+        with patch.object(analysis_cache, "_sample", wraps=analysis_cache._sample) as sample:
+            finish.setChecked(True)
+            self.wait_for(lambda: w.analysis_future is None)
+            self.assertEqual(w.samples[first].brightness, 255)
+            self.assertIs(w.samples[second], previous)
+            sample.assert_called_once()
+            self.assertEqual(sample.call_args.args[0], first)
+        self.assertEqual(w.file_list.count(), 2)
+        self.assertTrue(w.file_list.item(0).text().startswith("≈"))
+        self.assertEqual(w._current_image().path, second)
+        with patch.object(analysis_cache, "_stat") as stat:
+            w.brightness.setValue(180)
+            w._apply_tag_filters()
+            self.assertIsNone(w.analysis_future)
+            stat.assert_not_called()
+
+        item = w.file_list.currentItem()
+        self.assertTrue(item.font().bold())
+        self.assertEqual(item.foreground().color().name(), "#b00020")
+        option = QStyleOptionViewItem()
+        w.file_list.itemDelegate().initStyleOption(option, w.file_list.indexFromItem(item))
+        self.assertEqual(option.palette.color(QPalette.ColorRole.HighlightedText).name(), "#b00020")
+        w.similar_checkbox.setChecked(False)
+        item = w.file_list.currentItem()
+        self.assertFalse(item.font().bold())
+        self.assertIsNone(item.data(Qt.ItemDataRole.ForegroundRole))
+        self.assertFalse(item.text().startswith("≈"))
+
+    def test_similarity_then_brightness_revalidates(self):
+        self.check_second_feature(True)
+
+    def test_brightness_then_similarity_revalidates(self):
+        self.check_second_feature(False)
+
+    def test_second_feature_during_job(self):
+        from src import analysis_cache
+        album = self.album("during", 2)
+        for path in album.iterdir():
+            self.image("#969696").save(str(path))
+        w = self.window
+        w.load_folder_images(album)
+        entered, release = threading.Event(), threading.Event()
+        seen = []
+        original = analysis_cache._sample
+
+        def pause(path, *args):
+            if len(seen) == 1:
+                entered.set()
+                release.wait(4)
+            seen.append(path)
+            return original(path, *args)
+
+        with patch.object(analysis_cache, "_sample", pause):
+            try:
+                w.similar_checkbox.setChecked(True)
+                self.wait_for(entered.is_set)
+                self.image("white").save(str(seen[0]))
+                future = w.analysis_future
+                w.bright_checkbox.setChecked(True)
+                self.assertIs(w.analysis_future, future)
+            finally:
+                release.set()
+            self.wait_for(lambda: w.analysis_future is None)
+        self.assertEqual(w.samples[seen[0]].brightness, 255)
+        self.assertEqual(w.file_list.count(), 1)
+        self.assertEqual(len(seen), 3)
 
     def test_scrolling_replaces_obsolete_viewport_work_and_deduplicates(self):
         album = self.album("photos", 120)

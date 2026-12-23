@@ -18,10 +18,11 @@ from src.app_paths import data_dir
 from src.photo_culling import Sample, sample_image, sample_pixels
 from src.settings import THUMBNAIL_SIZES
 from src.thumbnail_cache import (
-    ThumbnailCache, load_thumbnail_for_display, read_thumbnail, thumbnail_lock,
+    ThumbnailCache, legacy_thumbnail, load_thumbnail_for_display, read_thumbnail, thumbnail_lock,
 )
 
-VERSION = 1
+# v1 could persist an unverified legacy JPEG under a replacement file’s identity.
+VERSION = 2
 BATCH = 128
 
 
@@ -113,36 +114,45 @@ def _write(db, rows):
 
 
 @timed("thumbnail_lookup")
-def _cached(cache, path, info):
+def _cached(cache, path, info, legacy):
+    if legacy:
+        size = cache.thumbnail_size
+        return legacy_thumbnail(cache.cache_dir, path, info, size.width(), size.height())
     return cache.cached_path_for(path, info)
 
 
-def _sample(path, info, caches):
+def _sample(path, info, caches, allow_legacy=True) -> tuple[Sample | None, bool]:
+    """Return pixels and whether their provenance allows persistent storage."""
     with thumbnail_lock(path):
-        for cache in caches:
-            candidate = _cached(cache, path, info)
-            if candidate is None:
-                continue
-            image = read_thumbnail(str(candidate))
-            if not image.isNull():
-                profile = current.get()
-                if profile:
-                    profile.counts["thumbnail_hits"] += 1
-                return sample_pixels(image)
+        # Prefer an identity-bound JPEG of any size over a legacy one.
+        for legacy in ((False, True) if allow_legacy else (False,)):
+            for cache in caches:
+                candidate = _cached(cache, path, info, legacy)
+                if candidate is None:
+                    continue
+                image = read_thumbnail(str(candidate))
+                if not image.isNull():
+                    profile = current.get()
+                    if profile:
+                        profile.counts["thumbnail_hits"] += 1
+                        if legacy:
+                            profile.counts["legacy_hits"] += 1
+                    return sample_pixels(image), not legacy
         cache = caches[0]
         size = cache.thumbnail_size
         decoded = []
         try:
             _, image = load_thumbnail_for_display(
                 path, cache.cache_dir, size.width(), size.height(), decode=True, decoded=decoded,
+                allow_legacy=False,
             )
         except OSError:
             image = None
         if image is not None:
-            return sample_pixels(image)
+            return sample_pixels(image), True
         if decoded:
-            return None if decoded[0].isNull() else sample_pixels(decoded[0])
-    return sample_image(path)
+            return (None if decoded[0].isNull() else sample_pixels(decoded[0])), True
+    return sample_image(path), True
 
 
 class AnalysisJob:
@@ -152,6 +162,7 @@ class AnalysisJob:
         self.cancel = cancel
         self.profile = profile
         self.done = 0
+        self.recheck = Event()
         self.memory = memory or {}
         self.updates: SimpleQueue[tuple[Path, Sample | None]] = SimpleQueue()
         # Snapshot the current settings; never touch a mutable GUI cache on a worker.
@@ -186,6 +197,23 @@ class AnalysisJob:
             if pending:
                 with _open_cache() as db:
                     self._run(db, pending, results)
+            # A second feature may have been enabled after some photos were
+            # read. Coalesce requests on this same worker, without decoding
+            # unchanged images a second time.
+            while self.recheck.is_set() and not self.cancel.is_set():
+                self.recheck.clear()
+                changed = []
+                for path, sample in results.items():
+                    if self.cancel.is_set():
+                        return results
+                    try:
+                        if sample is None or sample.signature != _signature(_stat(path)):
+                            changed.append(path)
+                    except OSError:
+                        changed.append(path)
+                if changed:
+                    with _open_cache() as db:
+                        self._run(db, changed, results)
             return results
         finally:
             current.reset(token)
@@ -193,7 +221,7 @@ class AnalysisJob:
     def _publish(self, results, path, sample):
         results[path] = sample
         self.updates.put((path, sample))
-        self.done += 1
+        self.done = len(results)
 
     def _read(self, path, saved, writes):
         info = _stat(path)
@@ -204,18 +232,16 @@ class AnalysisJob:
                 self.profile.counts["persistent_hits"] += 1
             return row
 
-        # The JPEG thumbnail key uses only size + mtime. A replaced source
-        # can retain both while changing its identity.
+        # Never use an unbound JPEG if we already know the source changed
+        # without changing size or mtime. A version-only upgrade is safe to try.
         previous = row or self.memory.get(path)
         old = previous.signature if previous else None
-        if (old and old.split(":")[:2] == sig.split(":")[:2]
-                and old.rsplit(":", 1)[0] != sig.rsplit(":", 1)[0]):
-            sample = sample_image(path)
-        else:
-            sample = _sample(path, info, self.caches)
+        replaced = (old and old.split(":")[:2] == sig.split(":")[:2]
+                    and old.rsplit(":", 1)[0] != sig.rsplit(":", 1)[0])
+        sample, verified = _sample(path, info, self.caches, not replaced)
         if sample is None or _signature(_stat(path)) != sig:
             return None
-        if writes is not None:
+        if verified and writes is not None:
             checksum = _checksum(sample.pixels, sample.brightness)
             writes.append((key, sig, sample.pixels, sample.brightness, checksum))
         return Sample(sample.pixels, sample.brightness, sig)

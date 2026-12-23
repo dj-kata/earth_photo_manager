@@ -449,7 +449,13 @@ class ReviewTests(unittest.TestCase):
         for enabled in (True, False):
             v._show_image.reset_mock()
             v.similar_checkbox.setChecked(enabled)
+            if enabled:
+                v.analysis_executor.submit.return_value = Future()
             MainWindow._change_analysis(v)
+            if enabled:
+                v._show_image.assert_not_called()
+                v.analysis_future.set_result(v.samples.copy())
+                v._collect_analysis()
             v._show_image.assert_called_once_with(v.images[1])
         v._show_image.reset_mock()
         v.file_list.setCurrentRow(2)

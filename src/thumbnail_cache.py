@@ -135,18 +135,35 @@ class ThumbnailCache:
         return None
 
 
+def legacy_thumbnail(
+    cache_dir: Path, source: Path, info: stat_result, width: int, height: int,
+) -> Path | None:
+    """Old entries are usable for display, but cannot prove source identity."""
+    path = make_thumbnail_path(cache_dir, source, info, width, height, legacy=True)
+    try:
+        # A more recent change/creation time is evidence against reuse.
+        # The converse is not proof (e.g. a moved or restored thumbnail).
+        if path.stat().st_mtime_ns >= info.st_ctime_ns:
+            return path
+    except OSError:
+        pass
+    return None
+
+
 def make_thumbnail_path(
     cache_dir: Path,
     source_path: Path,
     stat: stat_result,
     width: int,
     height: int,
+    *, legacy: bool = False,
 ) -> Path:
     digest, filename = make_thumbnail_digest_and_filename(
         source_path,
         stat,
         width,
         height,
+        legacy=legacy,
     )
     return cache_dir / digest[:2] / filename
 
@@ -156,6 +173,7 @@ def make_thumbnail_digest_and_filename(
     stat: stat_result,
     width: int,
     height: int,
+    *, legacy: bool = False,
 ) -> tuple[str, str]:
     try:
         normalized_path = str(source_path.resolve())
@@ -171,6 +189,10 @@ def make_thumbnail_digest_and_filename(
             str(height),
         ]
     )
+    if not legacy:
+        # Include the same identity fields as analysis_cache._signature. Keep
+        # the sharding and filename format understood by cache relocation.
+        key += f"|id:{stat.st_dev}:{stat.st_ino}:{stat.st_ctime_ns}"
     digest = hashlib.sha1(key.encode("utf-8")).hexdigest()
     safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", source_path.stem).strip("._")
     if not safe_stem:
@@ -186,6 +208,7 @@ def create_thumbnail_file_for_cache_dir(
     height: int,
     *,
     decoded: list[QImage] | None = None,
+    allow_legacy: bool = True,
 ) -> tuple[str, str | None]:
     profile_enabled = _thumbnail_profile_enabled()
     profile_start = time.perf_counter() if profile_enabled else 0.0
@@ -220,7 +243,12 @@ def create_thumbnail_file_for_cache_dir(
     )
     _add_thumbnail_profile_step(profile_steps, "make_cache_path", step_start)
     step_start = _thumbnail_profile_step_start(profile_steps)
-    if cache_path.exists():
+    hit = cache_path.is_file()
+    if not hit and allow_legacy:
+        old = legacy_thumbnail(cache_dir, source_path, stat, width, height)
+        if old is not None:
+            cache_path, hit = old, True
+    if hit:
         _add_thumbnail_profile_step(profile_steps, "cache_exists", step_start)
         _write_thumbnail_profile(
             source_path,
@@ -984,9 +1012,13 @@ def read_thumbnail(path: str) -> QImage:
 def load_thumbnail_for_display(
     source_path: Path, cache_dir: Path, width: int, height: int, *, decode: bool,
     decoded: list[QImage] | None = None,
+    allow_legacy: bool = True,
 ) -> tuple[str | None, QImage | None]:
     with thumbnail_lock(source_path):
-        return _load_thumbnail(source_path, cache_dir, width, height, decode=decode, decoded=decoded)
+        return _load_thumbnail(
+            source_path, cache_dir, width, height, decode=decode,
+            decoded=decoded, allow_legacy=allow_legacy,
+        )
 
 
 def _load_thumbnail(
@@ -997,10 +1029,11 @@ def _load_thumbnail(
     *,
     decode: bool,
     decoded: list[QImage] | None,
+    allow_legacy: bool,
 ) -> tuple[str | None, QImage | None]:
     """Look up/create the disk thumbnail and optionally decode it in a worker."""
     args = (str(source_path), str(cache_dir), width, height)
-    _source, cache_path = create_thumbnail_file_for_cache_dir(*args, decoded=decoded)
+    _source, cache_path = create_thumbnail_file_for_cache_dir(*args, decoded=decoded, allow_legacy=allow_legacy)
     if cache_path is None or not decode:
         return cache_path, None
     image = read_thumbnail(cache_path)
@@ -1012,7 +1045,7 @@ def _load_thumbnail(
         Path(cache_path).unlink(missing_ok=True)
     except OSError:
         return None, None
-    _source, cache_path = create_thumbnail_file_for_cache_dir(*args, decoded=decoded)
+    _source, cache_path = create_thumbnail_file_for_cache_dir(*args, decoded=decoded, allow_legacy=False)
     if cache_path is not None:
         image = read_thumbnail(cache_path)
         if not image.isNull():

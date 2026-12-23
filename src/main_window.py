@@ -39,6 +39,7 @@ from PySide6.QtGui import (
     QImageReader,
     QPainter,
     QPainterPath,
+    QPalette,
     QPen,
     QPixmap,
 )
@@ -68,6 +69,7 @@ from PySide6.QtWidgets import (
     QRadioButton,
     QScrollArea,
     QSpinBox,
+    QStyledItemDelegate,
     QSplitter,
     QStyle,
     QTableWidget,
@@ -2179,6 +2181,15 @@ class CopyBehaviorPreviewWindow(QMainWindow):
         self.preview.set_unavailable(text)
 
 
+class PhotoNameDelegate(QStyledItemDelegate):
+    def initStyleOption(self, option, index) -> None:  # noqa: N802
+        super().initStyleOption(option, index)
+        # Qt otherwise switches from Text to HighlightedText on selection.
+        brush = index.data(Qt.ItemDataRole.ForegroundRole)
+        if isinstance(brush, QBrush):
+            option.palette.setBrush(QPalette.ColorRole.HighlightedText, brush)
+
+
 class FileListWidget(QListWidget):
     delete_requested = Signal()
 
@@ -2475,6 +2486,11 @@ class MainWindow(QMainWindow):
         )
 
         self.file_list = FileListWidget()
+        self.file_list.setItemDelegate(PhotoNameDelegate(self.file_list))
+        palette = self.file_list.palette()
+        palette.setColor(QPalette.ColorRole.Text, QColor("#1f2933"))
+        palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#001f33"))
+        self.file_list.setPalette(palette)
         self.file_list.setViewMode(QListWidget.ViewMode.IconMode)
         self.file_list.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.file_list.setMovement(QListWidget.Movement.Static)
@@ -2497,18 +2513,15 @@ class MainWindow(QMainWindow):
                 border: 3px solid transparent;
                 border-radius: 4px;
                 padding: 6px;
-                color: #1f2933;
             }
             QListWidget::item:selected {
                 background: #d9ecff;
                 border: 3px solid #0078d4;
-                color: #001f33;
             }
             QListWidget::item:selected:active,
             QListWidget::item:selected:!active {
                 background: #d9ecff;
                 border: 3px solid #0078d4;
-                color: #001f33;
             }
             QListWidget::item:hover {
                 background: #eef6ff;
@@ -4049,12 +4062,14 @@ class MainWindow(QMainWindow):
             self._stop_analysis()
             return
         if self.analysis_future is not None:
+            if revalidate:
+                self.analysis_job.recheck.set()
             return
-        paths = [image.path for image in self.images
-                 if revalidate or self.samples.get(image.path) is None]
-        if not paths:
+        paths = [image.path for image in self.images]
+        if not paths or (not revalidate and all(self.samples.get(p) for p in paths)):
             return
-        self.analysis_profile = start_profile(len(self.images), len(self.images) - len(paths))
+        # Keep the full scope available if another feature joins this job.
+        self.analysis_profile = start_profile(len(paths), 0)
         # Keep list order within each priority band.
         visible = {item.path for _, item in self._visible_image_items()}
         if visible:
@@ -4067,7 +4082,7 @@ class MainWindow(QMainWindow):
         self.analysis_cancel = Event()
         self.analysis_job = AnalysisJob(
             paths, self.thumbnail_cache, self.analysis_cancel, self.analysis_profile,
-            self.samples.copy() if revalidate else None,
+            self.samples.copy(),
         )
         self.analysis_partial = {}
         self.next_highlight = 0.0
@@ -4098,6 +4113,7 @@ class MainWindow(QMainWindow):
             self.analysis_timer.start()
             return
         profile = self.analysis_profile
+        job = self.analysis_job
         self._stop_analysis()
         try:
             results = future.result()
@@ -4111,6 +4127,11 @@ class MainWindow(QMainWindow):
         for image in self.images:
             if image.path in results:
                 self.samples[image.path] = results[image.path]
+        # A toggle can arrive between the worker's last check and this Qt slot.
+        if job.recheck.is_set():
+            self._start_analysis(revalidate=True)
+            if self.analysis_future is not None:
+                return
         self._apply_tag_filters()
 
     def _highlight_progress(self, job: AnalysisJob) -> None:
@@ -4137,17 +4158,20 @@ class MainWindow(QMainWindow):
     def _highlight_item(item: QListWidgetItem) -> None:
         item.setBackground(QColor("#ffdf80"))
         item.setText("≈ " + item.text())
-        item.setForeground(QColor("#252018"))
+        item.setForeground(QColor("#b00020"))
+        font = item.font()
+        font.setBold(True)
+        item.setFont(font)
 
     def _change_analysis(self) -> None:
         enabled = self.similar_checkbox.isChecked()
-        self._start_analysis(revalidate=enabled and not self.bright_checkbox.isChecked())
+        self._start_analysis(revalidate=enabled)
         self._refresh_filter_chips()
         if not enabled or self.analysis_future is None:
             self._apply_tag_filters()
 
     def _change_brightness(self, enabled: bool) -> None:
-        self._start_analysis(revalidate=enabled and not self.similar_checkbox.isChecked())
+        self._start_analysis(revalidate=enabled)
         self._refresh_filter_chips()
         if not enabled or self.analysis_future is None:
             self._apply_tag_filters()
