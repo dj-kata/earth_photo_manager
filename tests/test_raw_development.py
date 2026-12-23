@@ -267,6 +267,7 @@ class RawDevelopmentTests(unittest.TestCase):
 
     def test_export_refresh_keeps_the_current_selection_and_preview(self):
         view = Mock(spec=MainWindow)
+        view.analysis_executor = Mock()
         view.samples = {self.source: None}
         original = ImageFile(self.source, self.root)
         other = ImageFile(self.root / "other.jpg", self.root)

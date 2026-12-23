@@ -5,7 +5,7 @@ import os
 import stat
 from collections import Counter
 from concurrent.futures import CancelledError
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event
 from typing import Callable
@@ -14,6 +14,7 @@ import numpy as np
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QImage, QImageReader
 
+from src.analysis_profile import read_original, timed
 from src.models import RAW_EXTENSIONS, ImageFile
 
 
@@ -21,6 +22,7 @@ from src.models import RAW_EXTENSIONS, ImageFile
 class Sample:
     pixels: bytes
     brightness: float
+    signature: str | None = field(default=None, compare=False, repr=False)
 
 
 def sample_image(path: Path) -> Sample | None:
@@ -29,16 +31,30 @@ def sample_image(path: Path) -> Sample | None:
     size = reader.size()
     if size.isValid() and max(size.width(), size.height()) > 128:
         reader.setScaledSize(size.scaled(QSize(128, 128), Qt.KeepAspectRatio))
-    image = reader.read()
+    image = read_original(reader)
     if image.isNull():
         logging.warning("Cannot decode %s: %s", path, reader.errorString())
         return None
+    return sample_pixels(image)
+
+
+@timed("resize")
+def _rgb_pixels(image: QImage) -> bytes:
     small = image.scaled(32, 32, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
     # 32 RGB pixels per row require no alignment padding.
     rgb = small.convertToFormat(QImage.Format_RGB888)
-    pixels = bytes(rgb.constBits())
+    return bytes(rgb.constBits())
+
+
+@timed("brightness")
+def _brightness(pixels: bytes) -> float:
     luma = sum(weight * sum(pixels[i::3]) for i, weight in enumerate((299, 587, 114)))
-    return Sample(pixels, luma / (1000 * 32 * 32))
+    return luma / (1000 * 32 * 32)
+
+
+def sample_pixels(image: QImage) -> Sample:
+    pixels = _rgb_pixels(image)
+    return Sample(pixels, _brightness(pixels))
 
 
 def analyze(paths: list[Path], cancel: Event) -> dict[Path, Sample | None]:
@@ -56,6 +72,7 @@ def analyze(paths: list[Path], cancel: Event) -> dict[Path, Sample | None]:
     return results
 
 
+@timed("similarity")
 def similar_neighbors(paths: list[Path], samples: dict[Path, Sample | None]) -> set[Path]:
     matches = set()
     # Overlap chunks by one image so comparisons across boundaries are included.

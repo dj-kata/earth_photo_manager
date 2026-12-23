@@ -38,6 +38,7 @@ class ThumbnailPipelineTests(unittest.TestCase):
     def tearDown(self):
         self.window.close()
         self.window.thumbnail_executor.shutdown(wait=True)
+        self.window.analysis_executor.shutdown(wait=True)
         self.app.processEvents()
 
     def wait_for(self, predicate, timeout=5.0):
@@ -61,6 +62,129 @@ class ThumbnailPipelineTests(unittest.TestCase):
         image = QImage(240, 160, QImage.Format.Format_RGB32)
         image.fill(QColor(color))
         return image
+
+    def test_analysis_progress_selection_and_profile(self):
+        import json
+        from src import analysis_cache
+
+        album = self.album("analysis", 5)
+        for path in album.iterdir():
+            self.image("white").save(str(path))
+        w = self.window
+        w.load_folder_images(album)
+        w.file_list.setCurrentRow(1)
+        w.file_list.item(3).setSelected(True)
+        selected = w._selected_images()
+        current = w._current_image()
+        gate = threading.Event()
+        original = analysis_cache._sample
+        log = self.root / "analysis.jsonl"
+
+        def slow(*args):
+            if w.analysis_job.done == 2:
+                gate.wait(4)
+            return original(*args)
+
+        with patch.dict(os.environ, EPM_ANALYSIS_PROFILE="1", EPM_ANALYSIS_PROFILE_LOG=str(log)), \
+                patch.object(analysis_cache, "_sample", slow):
+            try:
+                w.similar_checkbox.setChecked(True)
+                self.wait_for(lambda: "2 / 5 (40%)" in w.analysis_label.text())
+                self.wait_for(lambda: w.file_list.item(0).text().startswith("≈"))
+                w.bright_checkbox.setChecked(True)
+                w.brightness.setValue(210)
+                self.assertEqual(w.file_list.count(), 5)
+                self.assertEqual(w._selected_images(), selected)
+                self.assertEqual(w._current_image(), current)
+            finally:
+                gate.set()
+            self.wait_for(lambda: w.analysis_future is None)
+        self.assertEqual(w._selected_images(), selected)
+        self.assertEqual(w._current_image(), current)
+        self.assertFalse(w.analysis_label.text())
+        self.assertIsNotNone(w.preview._pixmap)
+        event = json.loads(log.read_text().splitlines()[-1])
+        self.assertEqual(event["counts"]["total"], 5)
+        self.assertGreater(event["ms"]["preview"], 0)
+        self.assertGreater(event["ms"]["raw_search"], 0)
+        self.assertGreater(event["ms"]["total"], 0)
+
+    def test_deleted_image_does_not_return_from_analysis(self):
+        from src import analysis_cache
+        import sqlite3
+        from contextlib import closing
+
+        album = self.album("delete", 4)
+        for path in album.iterdir():
+            self.image("white").save(str(path))
+        w = self.window
+        w.load_folder_images(album)
+        gate, ready = threading.Event(), threading.Event()
+        completed = []
+        original = analysis_cache._sample
+
+        def slow(path, *args):
+            if completed:
+                ready.set()
+                gate.wait(4)
+            completed.append(path)
+            return original(path, *args)
+
+        with patch.object(analysis_cache, "_sample", slow):
+            try:
+                w.bright_checkbox.setChecked(True)
+                self.wait_for(ready.is_set)
+                target = next(i for i in w.images if i.path == completed[0])
+                target.path.unlink()
+                w._remove_deleted_images_from_view([target], None, -1)
+            finally:
+                gate.set()
+            self.wait_for(lambda: w.analysis_future is None)
+        w.analysis_executor.submit(lambda: None).result(timeout=4)
+        self.assertNotIn(target.path, w.samples)
+        self.assertEqual(w.file_list.count(), 3)
+        with closing(sqlite3.connect(analysis_cache.cache_path())) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM samples").fetchone()[0], 3)
+
+    def test_analysis_switch_drops_old_results_and_prioritizes_viewport(self):
+        from src import analysis_cache
+
+        old = self.album("first", 60)
+        new = self.album("second", 2)
+        for album in (old, new):
+            for path in album.iterdir():
+                self.image("white" if album == new else "black").save(str(path))
+        w = self.window
+        w.load_folder_images(old)
+        w.file_list.scrollToBottom()
+        self.app.processEvents()
+        visible = {image.path for _, image in w._visible_image_items()}
+        self.assertTrue(visible)
+        gate, entered = threading.Event(), threading.Event()
+        order = []
+        original = analysis_cache._sample
+
+        def paused(path, *args):
+            order.append(path)
+            if path.parent == old:
+                entered.set()
+                gate.wait(4)
+            return original(path, *args)
+
+        with patch.object(analysis_cache, "_sample", paused):
+            try:
+                w.bright_checkbox.setChecked(True)
+                self.wait_for(entered.is_set)
+                self.assertIn(order[0], visible)
+                cancelled = w.analysis_cancel
+                w.load_folder_images(new)
+                self.assertTrue(cancelled.is_set())
+            finally:
+                gate.set()
+            self.wait_for(lambda: w.analysis_future is None)
+        self.assertEqual(set(w.samples), set(new.iterdir()))
+        self.assertEqual(w.file_list.count(), 2)
+        self.assertFalse(w.analysis_label.text())
 
     def test_scrolling_replaces_obsolete_viewport_work_and_deduplicates(self):
         album = self.album("photos", 120)

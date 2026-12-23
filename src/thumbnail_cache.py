@@ -17,6 +17,7 @@ from typing import BinaryIO
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QImage, QImageReader, QTransform
 
+from src.analysis_profile import read_original, timed
 from src.app_paths import THUMBNAIL_DIR_NAME, data_dir, thumbnail_dir
 from src.settings import THUMBNAIL_SIZES
 
@@ -121,10 +122,16 @@ class ThumbnailCache:
             self.thumbnail_size.height(),
         )
 
-    def cached_path_for(self, source_path: Path) -> Path | None:
-        cache_path = self.path_for(source_path)
-        if cache_path is not None and cache_path.exists():
-            return cache_path
+    def cached_path_for(
+        self, source_path: Path, info: stat_result | None = None,
+    ) -> Path | None:
+        cache_path = (self.path_for(source_path) if info is None
+                      else self.path_for_stat(source_path, info))
+        try:
+            if cache_path is not None and cache_path.is_file():
+                return cache_path
+        except OSError:
+            pass
         return None
 
 
@@ -177,6 +184,8 @@ def create_thumbnail_file_for_cache_dir(
     cache_dir_text: str,
     width: int,
     height: int,
+    *,
+    decoded: list[QImage] | None = None,
 ) -> tuple[str, str | None]:
     profile_enabled = _thumbnail_profile_enabled()
     profile_start = time.perf_counter() if profile_enabled else 0.0
@@ -230,18 +239,21 @@ def create_thumbnail_file_for_cache_dir(
         str(cache_path),
         width,
         height,
+        decoded=decoded,
         profile_start=profile_start,
         profile_steps=profile_steps,
         profile_metrics=profile_metrics,
     )
 
 
+@timed("thumbnail_generation")
 def create_thumbnail_file(
     source_path_text: str,
     cache_path_text: str,
     width: int,
     height: int,
     *,
+    decoded: list[QImage] | None = None,
     profile_start: float | None = None,
     profile_steps: _ProfileSteps | None = None,
     profile_metrics: _ProfileMetrics | None = None,
@@ -346,7 +358,9 @@ def create_thumbnail_file(
     _add_thumbnail_profile_step(profile_steps, "qimage_setup", step_start)
 
     step_start = _thumbnail_profile_step_start(profile_steps)
-    image = reader.read()
+    image = read_original(reader)
+    if decoded is not None:
+        decoded.append(image)  # Reuse the read even if saving the JPEG fails.
     _add_thumbnail_profile_step(profile_steps, "qimage_read", step_start)
     if image.isNull():
         _write_thumbnail_profile(
@@ -953,20 +967,43 @@ else:
         return QImage()
 
 
+# Bounded locks shared by the display and analysis workers. A cache miss,
+# generation and recovery from an unreadable JPEG are one critical section.
+_thumbnail_locks = [threading.RLock() for _ in range(128)]
+
+
+def thumbnail_lock(path: Path):
+    return _thumbnail_locks[hash(path) % len(_thumbnail_locks)]
+
+
+@timed("thumbnail_read")
+def read_thumbnail(path: str) -> QImage:
+    return QImage(path)
+
+
 def load_thumbnail_for_display(
+    source_path: Path, cache_dir: Path, width: int, height: int, *, decode: bool,
+    decoded: list[QImage] | None = None,
+) -> tuple[str | None, QImage | None]:
+    with thumbnail_lock(source_path):
+        return _load_thumbnail(source_path, cache_dir, width, height, decode=decode, decoded=decoded)
+
+
+def _load_thumbnail(
     source_path: Path,
     cache_dir: Path,
     width: int,
     height: int,
     *,
     decode: bool,
+    decoded: list[QImage] | None,
 ) -> tuple[str | None, QImage | None]:
     """Look up/create the disk thumbnail and optionally decode it in a worker."""
     args = (str(source_path), str(cache_dir), width, height)
-    _source, cache_path = create_thumbnail_file_for_cache_dir(*args)
+    _source, cache_path = create_thumbnail_file_for_cache_dir(*args, decoded=decoded)
     if cache_path is None or not decode:
         return cache_path, None
-    image = QImage(cache_path)
+    image = read_thumbnail(cache_path)
     if not image.isNull():
         return cache_path, image
 
@@ -975,9 +1012,9 @@ def load_thumbnail_for_display(
         Path(cache_path).unlink(missing_ok=True)
     except OSError:
         return None, None
-    _source, cache_path = create_thumbnail_file_for_cache_dir(*args)
+    _source, cache_path = create_thumbnail_file_for_cache_dir(*args, decoded=decoded)
     if cache_path is not None:
-        image = QImage(cache_path)
+        image = read_thumbnail(cache_path)
         if not image.isNull():
             return cache_path, image
     return None, None

@@ -8,6 +8,8 @@ import math
 import os
 from stat import S_ISREG
 from pathlib import Path
+from queue import Empty
+from time import monotonic
 from threading import Event
 from typing import Callable
 
@@ -78,8 +80,10 @@ from PySide6.QtWidgets import (
     QSizePolicy,
 )
 
+from src.analysis_cache import AnalysisJob, forget_samples
+from src.analysis_profile import profile_filter, start_profile, timed
 from src.flow_layout import FlowLayout
-from src.photo_culling import RawBatch, RawTarget, Sample, analyze, raw_targets, similar_neighbors
+from src.photo_culling import RawBatch, RawTarget, Sample, raw_targets, similar_neighbors
 from src.models import (
     IMAGE_EXTENSIONS,
     RAW_EXTENSIONS,
@@ -2326,6 +2330,7 @@ class ThumbnailCacheProgressDialog(QDialog):
 
 class MainWindow(QMainWindow):
     thumbnail_worker_done = Signal()
+    analysis_done = Signal()
     bulk_tag_progress = Signal(int)
     bulk_tag_done = Signal(object)
 
@@ -2354,11 +2359,15 @@ class MainWindow(QMainWindow):
             self._finish_bulk_tags, Qt.ConnectionType.QueuedConnection
         )
         self.thumbnail_executor = ThreadPoolExecutor(max_workers=THUMBNAIL_WORKER_COUNT)
+        self.analysis_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="analysis")
+        self.analysis_job: AnalysisJob | None = None
+        self.analysis_profile = None
         self.samples: dict[Path, Sample | None] = {}
         self.raw_scan_cancel: Event | None = None
         self.analysis_cancel = Event()
         self.analysis_future: Future | None = None
         self.analysis_timer = self._thumbnail_timer(100, self._collect_analysis)
+        self.analysis_done.connect(self._collect_analysis, Qt.ConnectionType.QueuedConnection)
         self.images: list[ImageFile] = []
         self.file_items_by_path: dict[str, QListWidgetItem] = {}
         self.include_filter_tag_ids: list[str] = []
@@ -3562,6 +3571,7 @@ class MainWindow(QMainWindow):
             self.thumbnail_queue.pop(path, None)
             self._invalidate_thumbnail(path)
             self.samples.pop(path, None)
+        self.analysis_executor.submit(forget_samples, deleted_paths)
         self._save_pending_thumbnails()
         self._apply_tag_filters(preserve_selection=False)
         self._restore_selection_after_delete(
@@ -4029,28 +4039,65 @@ class MainWindow(QMainWindow):
         self.analysis_cancel.set()
         self.analysis_timer.stop()
         self.analysis_future = None
+        self.analysis_job = None
+        self.analysis_partial = {}
+        self.analysis_profile = None
         self.analysis_label.clear()
 
-    def _start_analysis(self) -> None:
+    def _start_analysis(self, revalidate: bool = False) -> None:
         if not (self.bright_checkbox.isChecked() or self.similar_checkbox.isChecked()):
             self._stop_analysis()
             return
         if self.analysis_future is not None:
             return
-        paths = [image.path for image in self.images if image.path not in self.samples]
-        if paths:
-            self.analysis_cancel = Event()
-            self.analysis_label.setText(self._tr("analyzing"))
-            self.analysis_future = self.thumbnail_executor.submit(analyze, paths, self.analysis_cancel)
-            self.analysis_timer.start()
+        paths = [image.path for image in self.images
+                 if revalidate or self.samples.get(image.path) is None]
+        if not paths:
+            return
+        self.analysis_profile = start_profile(len(self.images), len(self.images) - len(paths))
+        # Keep list order within each priority band.
+        visible = {item.path for _, item in self._visible_image_items()}
+        if visible:
+            rows = [i for i, p in enumerate(paths) if p in visible]
+            if rows:
+                lo, hi = max(0, rows[0] - 16), rows[-1] + 17
+                paths = ([p for p in paths if p in visible]
+                         + [p for p in paths[lo:hi] if p not in visible]
+                         + paths[:lo] + paths[hi:])
+        self.analysis_cancel = Event()
+        self.analysis_job = AnalysisJob(
+            paths, self.thumbnail_cache, self.analysis_cancel, self.analysis_profile,
+            self.samples.copy() if revalidate else None,
+        )
+        self.analysis_partial = {}
+        self.next_highlight = 0.0
+        self.analysis_label.setText(f'{self._tr("analyzing")} 0 / {len(paths)} (0%)')
+        self.analysis_future = self.analysis_executor.submit(self.analysis_job.run)
+        self.analysis_future.add_done_callback(self._notify_analysis_done)
+        self.analysis_timer.start()
+
+    def _notify_analysis_done(self, future: Future) -> None:
+        # A queued callback from an old folder can only poll the current job.
+        if not self.thumbnail_closing:
+            try:
+                self.analysis_done.emit()
+            except RuntimeError:
+                pass  # Window already destroyed.
 
     def _collect_analysis(self) -> None:
         future = self.analysis_future
         if future is None:
             return
         if not future.done():
+            job = self.analysis_job
+            if self.similar_checkbox.isChecked() and monotonic() >= self.next_highlight:
+                self._highlight_progress(job)
+                self.next_highlight = monotonic() + 0.25
+            done, total = job.done, len(job.paths)
+            self.analysis_label.setText(f'{self._tr("analyzing")} {done} / {total} ({100 * done // total}%)')
             self.analysis_timer.start()
             return
+        profile = self.analysis_profile
         self._stop_analysis()
         try:
             results = future.result()
@@ -4060,18 +4107,47 @@ class MainWindow(QMainWindow):
             logging.exception("Photo analysis worker failed")
             self.analysis_label.setText(self._tr("analysis_failed"))
             return
+        self.analysis_profile = profile
         for image in self.images:
             if image.path in results:
                 self.samples[image.path] = results[image.path]
         self._apply_tag_filters()
 
+    def _highlight_progress(self, job: AnalysisJob) -> None:
+        # Only decorate visible rows, without moving them or applying brightness.
+        while True:
+            try:
+                path, sample = job.updates.get_nowait()
+            except Empty:
+                break
+            self.analysis_partial[path] = sample
+        rows = [self.file_list.row(item) for item, _ in self._visible_image_items()]
+        if not rows:
+            return
+        first = max(0, min(rows) - 1)
+        last = min(self.file_list.count(), max(rows) + 2)
+        paths = [self.file_list.item(i).data(Qt.ItemDataRole.UserRole).path for i in range(first, last)]
+        samples = {p: self.analysis_partial.get(p, self.samples.get(p)) for p in paths}
+        for path in similar_neighbors(paths, samples):
+            item = self.file_items_by_path[str(path)]
+            if not item.text().startswith("≈ "):
+                self._highlight_item(item)
+
+    @staticmethod
+    def _highlight_item(item: QListWidgetItem) -> None:
+        item.setBackground(QColor("#ffdf80"))
+        item.setText("≈ " + item.text())
+        item.setForeground(QColor("#252018"))
+
     def _change_analysis(self) -> None:
-        self._start_analysis()
+        enabled = self.similar_checkbox.isChecked()
+        self._start_analysis(revalidate=enabled and not self.bright_checkbox.isChecked())
         self._refresh_filter_chips()
-        self._apply_tag_filters()
+        if not enabled or self.analysis_future is None:
+            self._apply_tag_filters()
 
     def _change_brightness(self, enabled: bool) -> None:
-        self._start_analysis()
+        self._start_analysis(revalidate=enabled and not self.similar_checkbox.isChecked())
         self._refresh_filter_chips()
         if not enabled or self.analysis_future is None:
             self._apply_tag_filters()
@@ -4080,6 +4156,8 @@ class MainWindow(QMainWindow):
         if self.analysis_future is None:
             self._apply_tag_filters()
 
+    @profile_filter
+    @timed("list_rebuild")
     def _apply_tag_filters(self, preserve_selection: bool = True) -> None:
         scroll = self.file_list.verticalScrollBar().value()
         current = self._current_image()
@@ -4109,10 +4187,7 @@ class MainWindow(QMainWindow):
         if self.similar_checkbox.isChecked():
             paths = [image.path for image in self.images if str(image.path) in self.file_items_by_path]
             for path in similar_neighbors(paths, self.samples):
-                item = self.file_items_by_path[str(path)]
-                item.setBackground(QColor("#ffdf80"))
-                item.setText("≈ " + item.text())
-                item.setForeground(QColor("#252018"))
+                MainWindow._highlight_item(self.file_items_by_path[str(path)])
 
         restored_current_item: QListWidgetItem | None = None
         for path in selected_paths:
@@ -4135,8 +4210,8 @@ class MainWindow(QMainWindow):
             image = restored_current_item.data(Qt.ItemDataRole.UserRole)
             if isinstance(image, ImageFile):
                 self.settings.set_selected_image_path(image.path)
-                self._show_image(image)
-                self._refresh_current_image_tags()
+                has_raw = self._show_image(image)
+                self._refresh_current_image_tags(has_raw=has_raw)
         elif self.file_list.currentItem() is None:
             self.preview.set_image(None)
             if self.preview_window is not None:
@@ -4527,6 +4602,10 @@ class MainWindow(QMainWindow):
                 self.thumbnail_priority_queue.pop(path)
                 self.thumbnail_queue.pop(path, None)
             elif self.thumbnail_queue and not scrolling:
+                # Keep viewport work at full priority; avoid a second stream of
+                # background reads competing with the sequential analysis pass.
+                if self.analysis_future is not None and self.thumbnail_futures:
+                    break
                 # An ignored worker may still be finishing the previous size.
                 # Keep its replacement queued until that slot is released.
                 path = next((p for p in self.thumbnail_queue if p not in active), None)
@@ -4695,6 +4774,11 @@ class MainWindow(QMainWindow):
         dialog = ThumbnailCacheProgressDialog(self)
         source = self.thumbnail_cache.cache_dir
         active = tuple(self.thumbnail_futures)
+        restart_analysis = self.analysis_future is not None
+        if restart_analysis:
+            self._stop_analysis()
+        # Drain any cancelled job still writing to the old location.
+        active += (self.analysis_executor.submit(lambda: None),)
         report = dialog.progress.emit
         cancelled = dialog.cancel_requested.is_set
 
@@ -4730,6 +4814,8 @@ class MainWindow(QMainWindow):
             dialog.deleteLater()
             self.thumbnail_cache_changing = False
             self.thumbnail_visible_priority_timer.start(0)
+            if restart_analysis:
+                QTimer.singleShot(0, self._start_analysis)
 
         self.thumbnail_cache.cache_dir = destination
         if remaining:
@@ -4883,11 +4969,12 @@ class MainWindow(QMainWindow):
 
         self._scroll_file_list_item_to_center(item)
 
-    def _show_image(self, image: ImageFile) -> None:
+    @timed("preview")
+    def _show_image(self, image: ImageFile) -> bool:
         self.preview.set_image(image.path)
         if self.preview_window is not None:
             self.preview_window.set_image(image.path)
-        self._show_info(image.path, image.root)
+        return self._show_info(image.path, image.root)
 
     def open_preview_window(self) -> None:
         if self.preview_window is None:
@@ -5193,6 +5280,7 @@ class MainWindow(QMainWindow):
         self.status.setText(self._tr("image_editor_copied"))
 
     def _on_edited_image_saved(self, path: Path) -> None:
+        self.analysis_executor.submit(forget_samples, {path})
         if self.current_folder is not None and (
             path.parent == self.current_folder or any(image.path == path for image in self.images)
         ):
@@ -5271,6 +5359,7 @@ class MainWindow(QMainWindow):
         self.status.setText(self._tr("raw_development_settings_saved"))
 
     def _on_raw_developed(self, path: Path) -> None:
+        self.analysis_executor.submit(forget_samples, {path})
         image = next((image for image in self.images if image.path == path), None)
         if image is None:
             if path.parent == self.current_folder:
@@ -5313,7 +5402,7 @@ class MainWindow(QMainWindow):
         )
         self.file_list.scrollToItem(item, QAbstractItemView.ScrollHint.PositionAtCenter)
 
-    def _show_info(self, path: Path, root: Path) -> None:
+    def _show_info(self, path: Path, root: Path) -> bool:
         metadata = read_image_metadata(path)
         raw_path = find_raw_file_for_image(path, root)
         rows: list[tuple[str, str]] = [
@@ -5375,6 +5464,7 @@ class MainWindow(QMainWindow):
         )
 
         self._set_info_rows(rows)
+        return raw_path is not None
 
     def _reload_filter_tag_combos(self) -> None:
         available_tag_ids = self._tag_ids_in_current_folder()
@@ -5675,7 +5765,7 @@ class MainWindow(QMainWindow):
         finally:
             self.add_related_tag_combo.blockSignals(False)
 
-    def _refresh_current_image_tags(self) -> None:
+    def _refresh_current_image_tags(self, *, has_raw: bool | None = None) -> None:
         self.tag_chip_layout.clear()
         self._reload_add_related_tag_combo()
         image = self._current_image()
@@ -5685,10 +5775,9 @@ class MainWindow(QMainWindow):
         self.image_edit_action.setEnabled(enabled)
         self.copy_tweet_text_button.setEnabled(enabled)
         self.open_tweet_button.setEnabled(enabled)
-        self.raw_develop_button.setEnabled(
-            image is not None
-            and find_raw_file_for_image(image.path, image.root) is not None
-        )
+        if has_raw is None and image is not None:
+            has_raw = find_raw_file_for_image(image.path, image.root) is not None
+        self.raw_develop_button.setEnabled(enabled and bool(has_raw))
         self.add_tag_combo.setEnabled(enabled and bool(self._enabled_tags()))
         self.add_related_tag_combo.setEnabled(
             enabled and self.add_related_tag_combo.count() > 1
@@ -6704,6 +6793,7 @@ class MainWindow(QMainWindow):
         self._save_window_layout()
         self._save_pending_thumbnails()
         self._cancel_thumbnail_worker(clear_saved_queue=False)
+        self.analysis_executor.shutdown(wait=False)
         self.thumbnail_executor.shutdown(wait=False, cancel_futures=True)
         self.tag_store.close()
         if self.preview_window is not None:

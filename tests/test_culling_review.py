@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QSize, QTimer
 from PySide6.QtWidgets import QApplication, QCheckBox, QLabel, QListWidget, QMessageBox, QSpinBox, QWidget
 
 from src.main_window import MainWindow, FileListWidget, FILE_DELETE_MODE_PERMANENT, FILE_DELETE_MODE_TRASH
@@ -164,8 +164,11 @@ class ReviewTests(unittest.TestCase):
         v.analysis_cancel = Event()
         v.analysis_label = QLabel()
         v.analysis_timer = Mock()
+        v.analysis_executor = Mock()
+        v.thumbnail_cache = Mock(thumbnail_size=QSize(160, 120), cache_dir=self.root)
+        v._visible_image_items.return_value = []
         v.thumbnail_executor = Mock()
-        v.thumbnail_executor.submit.return_value = Future()
+        v.analysis_executor.submit.return_value = Future()
         v.ignore_folder_structure_filter_checkbox = QCheckBox()
         v.similar_checkbox = QCheckBox()
         v.bright_checkbox = QCheckBox()
@@ -226,7 +229,7 @@ class ReviewTests(unittest.TestCase):
         v.thumbnail_queue = {}
         v.thumbnail_visible_priority_timer = Mock()
         v.raw_scan_cancel = Event()
-        v.thumbnail_executor.submit.return_value = Future()
+        v.analysis_executor.submit.return_value = Future()
         v._image_paths_for_current_view.return_value = [self.jpeg]
         v._restore_or_clear_selected_image.return_value = True
         MainWindow.load_folder_images(v, self.root)
@@ -243,7 +246,7 @@ class ReviewTests(unittest.TestCase):
             v._collect_analysis()
         self.assertIsNone(v.analysis_future)
         self.assertNotEqual(v.analysis_label.text(), v._tr("analyzing"))
-        v.thumbnail_executor.submit.return_value = Future()
+        v.analysis_executor.submit.return_value = Future()
         v._start_analysis()
         v.analysis_future.cancel()
         v._collect_analysis()
@@ -275,7 +278,7 @@ class ReviewTests(unittest.TestCase):
         v._change_brightness(False)
         self.assertFalse(v.file_list.item(0).text().startswith("≈"))
         v.thumbnail_icon_cache = {}
-        v.thumbnail_executor.submit.return_value = Future()
+        v.analysis_executor.submit.return_value = Future()
         MainWindow._on_raw_developed(v, a.path)
         v.analysis_future.set_result({a.path: dark})
         v._collect_analysis()
