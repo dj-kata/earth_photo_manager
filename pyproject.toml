@@ -9,4 +9,5 @@ dependencies = [
     "numpy>=1.26",
     "PySide6>=6.6",
     "rawpy>=0.21",
+    "segno>=1.6",
 ]

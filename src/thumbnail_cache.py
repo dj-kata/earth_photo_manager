@@ -14,7 +14,7 @@ import threading
 import time
 from typing import BinaryIO
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QIODevice, QSaveFile, QSize, Qt
 from PySide6.QtGui import QImage, QImageReader, QTransform
 
 from src.analysis_profile import read_original, timed
@@ -413,7 +413,7 @@ def create_thumbnail_file(
 
     step_start = _thumbnail_profile_step_start(profile_steps)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    if not image.save(str(cache_path), "JPG", 82):
+    if not _save_atomic(image, cache_path):
         _add_thumbnail_profile_step(profile_steps, "qimage_save", step_start)
         _write_thumbnail_profile(
             source_path,
@@ -435,6 +435,17 @@ def create_thumbnail_file(
         profile_metrics,
     )
     return source_path_text, cache_path_text
+
+
+def _save_atomic(image: QImage, path: Path) -> bool:
+    """Readers should only see a complete JPEG, including across processes."""
+    output = QSaveFile(str(path))
+    if not output.open(QIODevice.OpenModeFlag.WriteOnly):
+        return False
+    if not image.save(output, "JPG", 82):
+        output.cancelWriting()
+        return False
+    return output.commit()
 
 
 def _save_image_thumbnail(
@@ -475,7 +486,7 @@ def _save_image_thumbnail(
 
     step_start = _thumbnail_profile_step_start(profile_steps)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    saved = image.save(str(cache_path), "JPG", 82)
+    saved = _save_atomic(image, cache_path)
     _add_thumbnail_profile_step(
         profile_steps,
         f"{profile_prefix}_save",
@@ -1051,3 +1062,39 @@ def _load_thumbnail(
         if not image.isNull():
             return cache_path, image
     return None, None
+
+
+def _complete_jpeg(path: Path) -> bytes | None:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if data.endswith(b"\xff\xd9") and not QImage.fromData(data, "JPEG").isNull():
+        return data
+    return None
+
+
+def mobile_thumbnail(source: Path, cache: Path) -> bytes | None:
+    """Share PC cache locks and generation. None requests an in-memory fallback."""
+    with thumbnail_lock(source):
+        try:
+            info = source.stat()
+            for size in reversed(THUMBNAIL_SIZES.values()):
+                candidate = make_thumbnail_path(cache, source, info, *size)
+                if candidate.is_file() and candidate.resolve().is_relative_to(cache.resolve()):
+                    data = _complete_jpeg(candidate)
+                    if data is not None:
+                        return data
+
+            width, height = THUMBNAIL_SIZES["large"]
+            target = make_thumbnail_path(cache, source, info, width, height)
+            if not target.resolve().is_relative_to(cache.resolve()):
+                return None
+            # A broken large entry would otherwise count as a cache hit.
+            target.unlink(missing_ok=True)
+            _, result = create_thumbnail_file(str(source), str(target), width, height)
+            if result:
+                return _complete_jpeg(target)
+        except (OSError, RuntimeError):
+            pass
+        return None

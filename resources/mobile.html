@@ -1,0 +1,391 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Earth Photo Manager</title>
+<style>
+* {box-sizing:border-box}
+body {margin:0 auto;max-width:1200px;padding:12px;background:#16191d;color:#f4f6fa;font:15px system-ui}
+header,footer,nav {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header {justify-content:space-between;margin:6px 0 14px}
+button,select {font:inherit;background:#292e35;border:0;border-radius:8px;color:inherit;min-height:44px;padding:8px;overflow-wrap:anywhere}
+button:active {background:#375670}
+button:disabled {opacity:.4}
+nav button {color:#9bd9ff;background:none}
+#folders {display:grid;gap:6px;margin:12px 0}
+#folders button {text-align:left}
+#grid {display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,var(--size,150px)),1fr));gap:8px}
+#grid button {padding:4px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px}
+#grid img {display:block;width:100%;aspect-ratio:4/3;object-fit:contain;background:#101215;margin-bottom:6px}
+#more {width:100%;margin-top:12px}
+dialog[open] {display:flex;flex-direction:column;width:100%;height:100dvh;max-width:none;max-height:none;background:#08090a;color:white;border:none;padding:12px}
+#stage {flex:1;min-height:0;touch-action:pinch-zoom;display:grid;grid-template:100% / 100%}
+#photo {width:100%;height:100%;object-fit:contain}
+#grid button {position:relative}
+.badges {position:absolute;inset:6px 7px 26px auto;display:flex;flex-direction:column;gap:2px;pointer-events:none}
+.badges span,#tags span {border-radius:20px;border:1px solid #ffffff55;font-weight:700;background:#394353}
+.badges span {min-width:32px;font-size:10px;line-height:16px;box-shadow:0 1px 3px #0006}
+#tags {display:flex;flex-wrap:wrap;gap:5px;justify-content:center;max-height:16dvh;overflow:auto}
+#tags span {padding:3px 10px;font-size:13px;overflow-wrap:anywhere;max-width:100%}
+#info {min-width:0;flex:1;text-align:center}
+#caption {display:block;max-height:10dvh;overflow:auto;margin:6px 0}
+#notice {font-size:12px;color:#c6cfd9;text-align:center;min-height:22px}
+#again {margin-left:6px}
+footer {flex-wrap:nowrap}
+#caption {flex:1;text-align:center;overflow-wrap:anywhere}
+body:has(dialog[open]) {overflow:hidden}
+</style>
+<header><strong>Earth Photo Manager</strong>
+<select id="size" aria-label="サムネイルサイズ">
+<option value="100px">小</option><option value="150px" selected>中</option><option value="240px">大</option>
+</select></header>
+<nav></nav>
+<div id="folders"></div>
+<main id="grid"></main>
+<p role="status"></p>
+<button id="more" hidden>続きを表示</button>
+<dialog>
+<button id="close">閉じる</button>
+<div id="stage"></div>
+<div id="notice"><span id="quality" role="status"></span><button id="again" hidden>高画質版を再試行</button></div>
+<div id="failure" role="alert" hidden>続きの読み込みに失敗しました。<button id="retry">再試行</button></div>
+<footer><button id="prev">前へ</button><div id="info"><span id="caption"></span><div id="tags"></div></div><button id="next">次へ</button></footer>
+</dialog>
+<script>
+const $ = selector => document.querySelector(selector)
+const viewer = $('dialog'), stage = $('#stage'), more = $('#more')
+const message = $('[role=status]')
+const levels = []
+let level, index = 0, display = 0, closing = false
+let active, neighbor, timer, start
+const recent = new Map()
+history.scrollRestoration = 'manual'
+
+function button(parent, name, action) {
+  const node = document.createElement('button')
+  node.textContent = name
+  node.onclick = action
+  parent.append(node)
+  return node
+}
+
+function chip(tag, short) {
+  const el = document.createElement('span')
+  const color = /^#[a-f0-9]{6}$/i.test(tag.color) ? tag.color : '#3b82f6'
+  const [r,g,b] = color.slice(1).match(/../g).map(x=>parseInt(x,16))
+  el.style.backgroundColor = color
+  el.style.color = .299*r+.587*g+.114*b >= 150 ? '#111827' : '#fff'
+  el.textContent = short ? Array.from(tag.name).slice(0,2).join('') : tag.name
+  return el
+}
+
+const badges = new ResizeObserver(entries=>{
+  for (const {target,contentRect} of entries) {
+    const max = Math.max(1,Math.floor((contentRect.height-6)/20))
+    const tags = target.tags
+    const visible = tags.length > max ? max-1 : tags.length
+    target.replaceChildren(...tags.slice(0,visible).map(t=>chip(t,true)))
+    if (visible < tags.length) {
+      const rest = document.createElement('span')
+      rest.textContent = '+'+(tags.length-visible)
+      target.append(rest)
+    }
+  }
+})
+
+function render(item) {
+  if (item.folder) {
+    button($('#folders'), '📁  '+item.name, () => enter(item))
+    return
+  }
+  const position = level.photos.push(item)-1
+  const tile = button($('#grid'), item.name, () => show(position))
+  const img = new Image()
+  img.loading = 'lazy'
+  img.fetchPriority = 'low'
+  img.alt = '読み込み失敗'
+  img.src = 'thumb/'+item.id
+  tile.prepend(img)
+  if (item.tags?.length) {
+    const stack = document.createElement('span')
+    stack.className = 'badges'
+    stack.tags = item.tags
+    tile.append(stack)
+    badges.observe(stack)
+  }
+}
+
+function enter(folder) {
+  if (level) {
+    level.scroll = scrollY
+    levels.length = level.depth+1
+    history.pushState({depth:levels.length},'')
+  }
+  const next = {depth:levels.length,folder,items:[],cursor:0,more:true,scroll:0}
+  levels.push(next)
+  mount(next)
+}
+
+function mount(next) {
+  invalidate()
+  level?.controller?.abort()
+  level = next
+  level.photos = []
+  badges.disconnect()
+  for (const selector of ['nav','#folders','#grid']) $(selector).replaceChildren()
+  for (let d=0;d<=level.depth;d++) {
+    if (d) $('nav').append('›')
+    button($('nav'), levels[d].folder.name, () => {
+      if (d !== level.depth) return history.go(d-level.depth)
+      const fresh = {depth:d,folder:level.folder,items:[],cursor:0,more:true,scroll:0}
+      levels[d] = fresh
+      mount(fresh)
+    })
+  }
+  level.items.forEach(render)
+  controls()
+  window.scrollTo(0,level.scroll)
+  if (!level.items.length && level.more) load()
+}
+
+function controls() {
+  more.hidden = !level.more || !!level.pending
+  more.textContent = level.failed ? '再試行' : '続きを表示'
+  message.textContent = level.failed ? '読み込めません。PCの共有状態を確認してください。'
+    : level.pending ? '読み込み中…' : level.items.length ? '' : '表示できる項目がありません'
+  $('#failure').hidden = !level.failed
+  $('#prev').disabled = index === 0
+  $('#next').disabled = index+1 >= level.photos.length && !level.more
+}
+
+function load() {
+  if (level.pending) return level.pending
+  if (!level.more) return Promise.resolve(false)
+  const current = level
+  current.failed = false
+  current.controller = new AbortController()
+  current.pending = fetchPage(current,current.controller.signal).finally(() => {
+    current.pending = null
+    if (current === level) controls()
+  })
+  controls()
+  return current.pending
+}
+
+async function fetchPage(current,signal) {
+  try {
+    const response = await fetch('list/'+current.folder.id+'/'+current.cursor,{signal})
+    if (!response.ok) throw Error()
+    const page = await response.json()
+    if (current !== level || signal.aborted) return false
+    current.items.push(...page.items)
+    page.items.forEach(render)
+    current.cursor = page.next
+    current.more = page.more
+    return true
+  } catch {
+    if (current === level && !signal.aborted) current.failed = true
+    return false
+  }
+}
+
+function invalidate() {
+  display++
+  clearTimeout(timer)
+  active?.controller.abort()
+  neighbor?.controller.abort()
+  active = neighbor = null
+  recent.clear()
+  start = null
+}
+
+// Retain compressed data only in this viewer. Keep at most three decoded
+// images and require the server to revalidate before showing a cached photo.
+function remember(id,entry) {
+  recent.delete(id)
+  recent.set(id,entry)
+  let bytes = 0
+  for (const [i,[key,value]] of Array.from(recent).reverse().entries()) {
+    bytes += value.blob.size
+    if (i >= 3) value.img = null
+    if (bytes > 12*1024*1024 || i >= 16) recent.delete(key)
+  }
+}
+
+function request(item, low=false) {
+  const controller = new AbortController()
+  const task = {id:item.id,controller}
+  const cached = recent.get(item.id)
+  const headers = low ? {'X-Prefetch':'1'} : {}
+  if (cached) headers['If-None-Match'] = cached.etag
+  task.result = (async()=>{
+    const response = await fetch('preview/'+item.id,{
+      signal:controller.signal, priority:low?'low':'high',
+      headers
+    })
+    if (controller.signal.aborted) return null
+    const reuse = response.status === 304 && cached
+    if (!response.ok && !reuse) throw Error()
+    if (reuse && cached.img) {
+      remember(item.id,cached)
+      return cached.img
+    }
+    const img = new Image()
+    const blob = reuse ? cached.blob : await response.blob()
+    const url = URL.createObjectURL(blob)
+    try {
+      img.src = url
+      await img.decode()
+      const etag = reuse ? cached.etag : response.headers.get('ETag')
+      if (etag && !controller.signal.aborted) remember(item.id,{img,etag,blob})
+      task.ready = true
+      return img
+    } finally { URL.revokeObjectURL(url) }
+  })().catch(()=>{ task.failed = true; return null })
+  return task
+}
+
+function present(img,item,quality) {
+  img.id = 'photo'
+  img.alt = item.name
+  img.dataset.quality = quality
+  stage.replaceChildren(img)
+}
+
+async function preview(item,direction) {
+  clearTimeout(timer)
+  active?.controller.abort()
+  if (neighbor?.id !== item.id || neighbor?.failed) {
+    neighbor?.controller.abort()
+    neighbor = null
+  }
+  // Revalidate a completed prefetch before use. Adopt an in-flight one.
+  const task = active = neighbor && !neighbor.ready ? neighbor : request(item)
+  neighbor = null
+  const status = $('#quality')
+  status.textContent = '高画質版を読み込み中…'
+  $('#again').hidden = true
+  stage.replaceChildren()
+  stage.dataset.item = item.id
+  // Reuse the decoded list element. Keep its layout space in the grid.
+  const tile = $('#grid').children[index]
+  const listed = tile.querySelector('img')
+  let thumb
+  if (listed.complete && listed.naturalWidth) {
+    thumb = listed
+    listed.replaceWith(listed.cloneNode())
+  } else {
+    thumb = new Image()
+    thumb.src = 'thumb/'+item.id
+  }
+  function fallback() {
+    if (active !== task || task.high) return
+    present(thumb,item,'thumb')
+    if (task.failed) status.textContent = '高画質版を取得できません。低解像度で表示中'
+  }
+  thumb.loading = 'eager'
+  if (thumb.complete && thumb.naturalWidth) fallback()
+  else thumb.onload = fallback
+  const img = await task.result
+  if (active !== task) return
+  if (!img) {
+    task.failed = true
+    status.textContent = stage.firstChild ? '高画質版を取得できません。低解像度で表示中'
+      : '写真を取得できません。削除や共有停止をご確認ください'
+    $('#again').hidden = false
+    return
+  }
+  task.high = true
+  present(img,item,'high')
+  status.textContent = ''
+  const adjacent = level.photos[index+direction]
+  if (!adjacent || recent.get(adjacent.id)?.img || navigator.connection?.saveData) return
+  timer = setTimeout(()=>{
+    if (active !== task || document.hidden) return
+    neighbor = request(adjacent,true)
+    timer = setTimeout(()=>{neighbor?.controller.abort(); neighbor=null},5000)
+  },350)
+}
+
+async function show(i, restore=false) {
+  if (i < 0 || closing || (i >= level.photos.length && !level.more)) return
+  const current = level
+  const ticket = ++display
+  current.advance = i === current.photos.length && current.more
+  if (current.advance) {
+    if (!await load() || ticket !== display || !viewer.open) return
+  }
+  const item = current.photos[i]
+  if (!item) return
+  const direction = viewer.open && i < index ? -1 : 1
+  if (!viewer.open) {
+    if (!restore) history.pushState({depth:level.depth,view:true},'')
+    viewer.showModal()
+  }
+  index = i
+  level.last = i
+  $('#caption').textContent = item.name
+  $('#tags').replaceChildren(...(item.tags||[]).map(t=>chip(t,false)))
+  $('#tags').scrollTop = 0
+  controls()
+  preview(item,direction)
+}
+
+function closeView() {
+  if (closing || !viewer.open) return
+  closing = true
+  invalidate()
+  history.back()
+}
+
+function dismiss() {
+  invalidate()
+  closing = false
+  level.advance = false
+  viewer.close()
+  stage.replaceChildren()
+  $('#tags').replaceChildren()
+  $('#grid').children[index]?.scrollIntoView({block:'nearest'})
+}
+
+window.addEventListener('popstate',({state})=>{
+  if (viewer.open) dismiss()
+  const target = levels[Math.max(0,state?.depth||0)] || levels[0]
+  if (target !== level) {
+    level.scroll = scrollY
+    mount(target)
+  }
+  if (state?.view && target.photos[target.last]) show(target.last,true)
+  else if (state?.view || state?.depth >= levels.length) history.replaceState({depth:target.depth},'')
+})
+
+// One spare top entry per visit, armed only by a real interaction.
+function guard() {
+  if (level.depth || history.state?.guarded || viewer.open) return
+  history.replaceState({depth:-1},'')
+  history.pushState({depth:0,guarded:true},'')
+}
+document.addEventListener('click',guard,{capture:true})
+$('#again').onclick = () => preview(level.photos[index],1)
+$('#retry').onclick = () => level.advance ? show(index+1) : load()
+stage.ontouchstart = e => { start = e.touches.length === 1 ? e.touches[0] : null }
+stage.ontouchend = e => {
+  if (!start || window.visualViewport?.scale > 1) return
+  const dx = e.changedTouches[0].clientX-start.clientX
+  const dy = e.changedTouches[0].clientY-start.clientY
+  start = null
+  if (Math.abs(dx) > Math.max(48, Math.abs(dy))) show(index-Math.sign(dx))
+}
+$('#prev').onclick = () => show(index-1)
+$('#next').onclick = () => show(index+1)
+$('#close').onclick = closeView
+viewer.oncancel = event => {event.preventDefault(); closeView()}
+$('#size').onchange = e => $('#grid').style.setProperty('--size',e.target.value)
+more.onclick = load
+new IntersectionObserver(entries => {
+  if (entries[0].isIntersecting && !level.failed && level.more && !viewer.open) load()
+}, {rootMargin:'400px'}).observe(more)
+history.replaceState({depth:0},'')
+enter({id:'roots',name:'写真置き場'})
+</script>
+</html>

@@ -181,6 +181,14 @@ class AppSettings:
             QSettings.Format.IniFormat,
         )
 
+    def mobile_options(self) -> tuple[int, str]:
+        return (self._settings.value("mobile/port", 8080, int),
+                self._settings.value("mobile/edge", "1920", str))
+
+    def set_mobile_options(self, port: int, edge: str) -> None:
+        self._settings.setValue("mobile/port", port)
+        self._settings.setValue("mobile/edge", edge)
+
     def root_folders(self) -> list[Path]:
         values = self._settings.value("root_folders", [], list)
         if isinstance(values, str):
@@ -265,20 +273,36 @@ class AppSettings:
         path = Path(value) if value else None
         return path if path is not None and path.is_absolute() else thumbnail_dir()
 
+    def thumbnail_cache_history(self) -> tuple[Path, ...]:
+        # Already normalized at commit time. Do not probe disconnected disks.
+        values = self._settings.value("thumbnail_cache_history", [])
+        if isinstance(values, str):
+            values = [values]
+        return tuple(Path(value) for value in values if value and Path(value).is_absolute())
+
     def set_thumbnail_cache_dir(self, path: Path) -> None:
-        # Persist the switch before the migration deletes any old copies.
+        # Commit both keys in the same atomic INI sync, before deleting old copies.
+        # Include the previous location even on the first switch after an upgrade.
         key = "thumbnail_cache_dir"
-        previous = self._settings.value(key)
-        if path == thumbnail_dir():
+        history_key = "thumbnail_cache_history"
+        previous = {name: self._settings.value(name) for name in (key, history_key)}
+        default = thumbnail_dir()
+        history = set(self.thumbnail_cache_history())
+        for location in (self.thumbnail_cache_dir(), path):
+            if location != default:
+                history.add(location.resolve())
+        self._settings.setValue(history_key, sorted(map(str, history)))
+        if path == default:
             self._settings.remove(key)
         else:
             self._settings.setValue(key, str(path))
         self._settings.sync()
         if self._settings.status() != QSettings.Status.NoError:
-            if previous is None:
-                self._settings.remove(key)
-            else:
-                self._settings.setValue(key, previous)
+            for name, value in previous.items():
+                if value is None:
+                    self._settings.remove(name)
+                else:
+                    self._settings.setValue(name, value)
             self._settings.sync()
             raise OSError(errno.EACCES, os.strerror(errno.EACCES), self._settings.fileName())
 

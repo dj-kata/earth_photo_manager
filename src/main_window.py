@@ -98,7 +98,8 @@ from src.preview_window import ImagePreviewLabel, PreviewWindow
 from src.photo_editorial_model import MIN_EDITORIAL_PHOTOS
 from src.photo_editorial_window import PhotoEditorialWindow
 from src.raw_development_window import RawDevelopmentWindow
-from src.app_paths import data_dir, thumbnail_dir
+from src.mobile_dialog import MobileDialog
+from src.app_paths import internal_directories, is_internal, thumbnail_dir
 from src.photo_order import PhotoOrder, creation_ns, ordered_paths
 from src.settings import (
     AppSettings,
@@ -205,6 +206,8 @@ TRANSLATIONS = {
         "tag": "Tag",
         "language": "Language",
         "help": "Help",
+        "mobile": "Mobile gallery",
+        "mobile_active": "● Mobile sharing active",
         "settings": "Settings",
         "exit": "Exit",
         "preview_window": "Preview Window",
@@ -589,6 +592,8 @@ TRANSLATIONS = {
         "tag": "タグ",
         "language": "言語",
         "help": "ヘルプ",
+        "mobile": "スマホで閲覧",
+        "mobile_active": "● スマホ共有中",
         "settings": "設定",
         "exit": "終了",
         "preview_window": "プレビューウィンドウ",
@@ -2396,6 +2401,9 @@ class MainWindow(QMainWindow):
             QSize(*THUMBNAIL_SIZES[self.thumbnail_size]),
             self.settings.thumbnail_cache_dir(),
         )
+        self.internal_dirs = internal_directories(
+            self.thumbnail_cache.cache_dir, self.settings.thumbnail_cache_history()
+        )
         self.thumbnail_cache_changing = False
         # The background queue is FIFO; viewport priority is replaced on scroll.
         self.thumbnail_queue: OrderedDict[Path, None] = OrderedDict()
@@ -2803,7 +2811,13 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.addWidget(self.main_splitter)
-        layout.addWidget(self.status)
+        status_row = QHBoxLayout()
+        status_row.addWidget(self.status, 1)
+        self.mobile_indicator = QPushButton()
+        self.mobile_indicator.clicked.connect(self.mobile_dialog.exec)
+        self.mobile_dialog.sharing_changed.connect(self._refresh_mobile_status)
+        status_row.addWidget(self.mobile_indicator)
+        layout.addLayout(status_row)
         self.setCentralWidget(root)
         self._reload_add_tag_combo()
         self._reload_filter_tag_combos()
@@ -2827,6 +2841,9 @@ class MainWindow(QMainWindow):
         self.settings_action = QAction(self)
         self.settings_action.triggered.connect(self.open_settings)
         self.file_menu.addAction(self.settings_action)
+        self.mobile_dialog = MobileDialog(self)
+        self.mobile_action = self.file_menu.addAction(self._tr("mobile"))
+        self.mobile_action.triggered.connect(self.mobile_dialog.exec)
         self.file_menu.addSeparator()
         self.exit_action = QAction(self)
         self.exit_action.triggered.connect(self.close)
@@ -2998,7 +3015,15 @@ class MainWindow(QMainWindow):
         else:
             self.status.setText(self._tr("add_root_prompt"))
 
+    def _refresh_mobile_status(self) -> None:
+        active = self.mobile_dialog.server is not None
+        self.mobile_action.setText(self._tr("mobile_active" if active else "mobile"))
+        self.mobile_indicator.setText(self._tr("mobile_active"))
+        self.mobile_indicator.setVisible(active)
+        self.mobile_dialog.setWindowTitle(self._tr("mobile"))
+
     def _retranslate_ui(self) -> None:
+        self._refresh_mobile_status()
         self.setWindowTitle(self._tr("app_title"))
         self.file_menu.setTitle(self._tr("file"))
         self.view_menu.setTitle(self._tr("view"))
@@ -3087,6 +3112,7 @@ class MainWindow(QMainWindow):
         path = Path(folder).expanduser().resolve()
         if path not in self.roots:
             self.roots.append(path)
+            self.mobile_dialog.stop()
             self.settings.set_root_folders(self.roots)
             self._refresh_folder_tree(select_path=path)
 
@@ -3099,6 +3125,7 @@ class MainWindow(QMainWindow):
             return
         root = Path(root_value)
         self.roots = [registered for registered in self.roots if registered != root]
+        self.mobile_dialog.stop()
         self.settings.set_root_folders(self.roots)
         self._refresh_folder_tree()
 
@@ -3791,7 +3818,8 @@ class MainWindow(QMainWindow):
 
     def _refresh_folder_tree(self, select_path: Path | None = None) -> None:
         self.folder_tree.clear()
-        for root in self.roots:
+        visible = [root for root in self.roots if not is_internal(root.resolve(), self.internal_dirs)]
+        for root in visible:
             item = self._make_folder_item(root, root)
             self.folder_tree.addTopLevelItem(item)
             self._refresh_folder_tag_widget(item)
@@ -3801,7 +3829,7 @@ class MainWindow(QMainWindow):
         if target is None and self.restore_selected_image_path is not None:
             target = self.restore_selected_image_path.parent
         if target is None:
-            target = self.roots[0] if self.roots else None
+            target = visible[0] if visible else None
         if target is None:
             self.load_folder_images(None)
             return
@@ -3810,7 +3838,7 @@ class MainWindow(QMainWindow):
         if found is not None:
             self.folder_tree.setCurrentItem(found)
         else:
-            fallback = self.roots[0] if self.roots else None
+            fallback = visible[0] if visible else None
             self.load_folder_images(fallback)
 
     def _make_folder_item(self, folder: Path, root: Path) -> QTreeWidgetItem:
@@ -3839,16 +3867,11 @@ class MainWindow(QMainWindow):
         self._clear_tree_item_children(item)
 
         try:
-            internal_dirs = {
-                data_dir().resolve(),
-                thumbnail_dir().resolve(),
-                self.thumbnail_cache.cache_dir.resolve(),
-            }
             folders = sorted(
                 [
                     path
                     for path in folder.iterdir()
-                    if path.is_dir() and path.resolve() not in internal_dirs
+                    if path.is_dir() and not is_internal(path.resolve(), self.internal_dirs)
                 ],
                 key=lambda path: path.name.lower(),
             )
@@ -4807,7 +4830,11 @@ class MainWindow(QMainWindow):
 
         def transfer() -> int:
             # Use a worker-local QSettings instance, never a GUI-thread object.
-            wait(active)
+            pending = active
+            while pending:
+                if cancelled():
+                    raise CancelledError
+                _, pending = wait(pending, timeout=0.1)
             return relocate_thumbnail_cache(
                 source, destination, migrate=migrate,
                 save_location=AppSettings().set_thumbnail_cache_dir,
@@ -4815,6 +4842,8 @@ class MainWindow(QMainWindow):
                 cancelled=cancelled,
             )
 
+        self.mobile_dialog.stop()
+        active += self.mobile_dialog.pending_requests()
         self.thumbnail_cache_changing = True
         try:
             future = self.thumbnail_executor.submit(transfer)
@@ -4841,6 +4870,12 @@ class MainWindow(QMainWindow):
                 QTimer.singleShot(0, self._start_analysis)
 
         self.thumbnail_cache.cache_dir = destination
+        self.internal_dirs = internal_directories(
+            destination, self.settings.thumbnail_cache_history()
+        )
+        if any(destination.is_relative_to(root) or root.is_relative_to(destination)
+               for root in self.roots):
+            self._refresh_folder_tree(select_path=self.current_folder)
         if remaining:
             QMessageBox.warning(
                 self, self._tr("thumbnail_cache_dir"),
@@ -6811,6 +6846,7 @@ class MainWindow(QMainWindow):
         if self.raw_scan_cancel is not None:
             self.raw_scan_cancel.set()
         self._stop_analysis()
+        self.mobile_dialog.stop()
         self.thumbnail_closing = True
         self.bulk_tag_executor.shutdown(wait=False, cancel_futures=True)
         self._save_window_layout()

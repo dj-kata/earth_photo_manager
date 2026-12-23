@@ -42,3 +42,13 @@ def tag_database_path() -> Path:
 
 def settings_path() -> Path:
     return data_dir() / SETTINGS_FILENAME
+
+
+def internal_directories(cache: Path, history: tuple[Path, ...]) -> tuple[Path, ...]:
+    # History includes previously selected locations, even after a full migration.
+    return tuple(dict.fromkeys((data_dir().resolve(), thumbnail_dir().resolve(),
+                                cache.resolve(), *history)))
+
+
+def is_internal(resolved: Path, directories: tuple[Path, ...]) -> bool:
+    return any(resolved.is_relative_to(base) for base in directories)
