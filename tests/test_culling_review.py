@@ -505,7 +505,12 @@ class ReviewTests(unittest.TestCase):
             path.unlink()
             deleted.append(path)
             if len(deleted) == 1:
+                before = denied.stat()
                 (denied / "new").touch()
+                # Simulate an actual directory stamp change deterministically.
+                # A rapid touch can share the same filesystem timestamp as
+                # the original scan, so it need not exercise the denied rescan.
+                os.utime(denied, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
 
         with patch("os.scandir", limited), self.assertLogs(level="ERROR"):
             RawBatch(approved, remove).run(images, Event())

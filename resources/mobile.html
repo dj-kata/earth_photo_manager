@@ -8,7 +8,7 @@
 body {margin:0 auto;max-width:1200px;padding:12px;background:#16191d;color:#f4f6fa;font:15px system-ui}
 header,footer,nav {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 header {justify-content:space-between;margin:6px 0 14px}
-button,select {font:inherit;background:#292e35;border:0;border-radius:8px;color:inherit;min-height:44px;padding:8px;overflow-wrap:anywhere}
+button,select,input {font:inherit;background:#292e35;border:0;border-radius:8px;color:inherit;min-height:44px;padding:8px;overflow-wrap:anywhere}
 button:active {background:#375670}
 button:disabled {opacity:.4}
 nav button {color:#9bd9ff;background:none}
@@ -32,14 +32,39 @@ dialog[open] {display:flex;flex-direction:column;width:100%;height:100dvh;max-wi
 #notice {font-size:12px;color:#c6cfd9;text-align:center;min-height:22px}
 #again {margin-left:6px}
 footer {flex-wrap:nowrap}
+#photo-location {display:block;color:#c6cfd9;overflow-wrap:anywhere;max-height:6dvh;overflow:auto}
 #caption {flex:1;text-align:center;overflow-wrap:anywhere}
 body:has(dialog[open]) {overflow:hidden}
+#filter-panel {background:#20242b}
+#filter-panel fieldset {border:1px solid #596574;border-radius:8px;margin:8px 0;padding:10px}
+#filter-panel label {display:flex;gap:8px;align-items:center;margin:3px 0}
+#filter-panel input[type=checkbox] {min-height:auto;width:20px;height:20px;flex-shrink:0}
+#filter-panel input[type=text] {width:100%}
+#filter-scroll {overflow:auto;flex:1;min-height:0}
+#filter-panel footer {justify-content:space-between}
+#filter-options {display:grid;gap:6px}
+#filter-tags {display:grid;gap:6px}
+#filter-tags article {border-bottom:1px solid #596574;padding:6px 0}
+#filter-tags article div {display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+#filter-tags .retained {border-left:2px solid #e8b765;padding-left:8px}
+#search-info {margin:8px 0}
+#search-chips {display:flex;flex-wrap:wrap;gap:6px}
+#search-chips button {font-size:13px}
+#tags span[role=button] {cursor:pointer}
+#grid button small {display:block;overflow:hidden;text-overflow:ellipsis;color:#c6cfd9}
+
 </style>
 <header><strong>Earth Photo Manager</strong>
+<button id="filter">フィルタ</button>
 <select id="size" aria-label="サムネイルサイズ">
 <option value="100px">小</option><option value="150px" selected>中</option><option value="240px">大</option>
 </select></header>
 <nav></nav>
+<section id="search-info" hidden>
+<div id="search-summary" role="status"></div><div id="search-chips"></div>
+<button id="search-before" hidden>前のページ</button><button id="search-end">検索終了</button><button id="search-rescan">再走査</button>
+<button id="search-cancel" hidden>中止</button><button id="search-retry" hidden>再試行</button>
+</section>
 <div id="folders"></div>
 <main id="grid"></main>
 <p role="status"></p>
@@ -47,17 +72,38 @@ body:has(dialog[open]) {overflow:hidden}
 <dialog>
 <button id="close">閉じる</button>
 <div id="stage"></div>
-<div id="notice"><span id="quality" role="status"></span><button id="again" hidden>高画質版を再試行</button></div>
-<div id="failure" role="alert" hidden>続きの読み込みに失敗しました。<button id="retry">再試行</button></div>
-<footer><button id="prev">前へ</button><div id="info"><span id="caption"></span><div id="tags"></div></div><button id="next">次へ</button></footer>
+<div id="notice"><span id="quality" role="status"></span><span id="resume-notice" role="status"></span><button id="again" hidden>高画質版を再試行</button></div>
+<div id="failure" role="alert" hidden><span id="failure-message">続きの読み込みに失敗しました。</span><button id="retry">再試行</button><button id="recover-cancel" hidden>中止</button></div>
+<footer><button id="prev">前へ</button><div id="info"><span id="caption"></span><small id="photo-location"></small><div id="tags"></div></div><button id="next">次へ</button></footer>
+</dialog>
+<dialog id="filter-panel" aria-label="写真フィルタ">
+<header><strong>フィルタ</strong><button id="filter-close">キャンセル</button></header>
+<div id="filter-scroll">
+<label>検索範囲<select id="filter-scope"><option value="current">現在のフォルダ</option><option value="descendants">現在のフォルダ以下</option><option value="all">すべての写真置き場</option></select></label>
+<label>ファイル名<input id="filter-name" type="text" maxlength="512" placeholder="部分一致"></label>
+<fieldset id="filter-statuses" hidden><legend>写真の状態</legend>
+<label>お気に入り<select id="filter-favorite"><option value="all">すべて</option><option value="yes">お気に入りのみ</option><option value="no">お気に入り以外</option></select></label>
+<label>投稿<select id="filter-posted"><option value="all">すべて</option><option value="yes">投稿済み</option><option value="no">未投稿</option></select></label>
+</fieldset>
+<fieldset id="filter-tag-options" hidden><legend>タグ</legend>
+<label>含める条件<select id="filter-logic"><option value="and">AND（すべて）</option><option value="or">OR（いずれか）</option></select></label>
+<label><input id="filter-untagged" type="checkbox">タグ未設定のみ</label>
+<button id="filter-catalog">範囲内のタグ候補を取得</button><button id="filter-catalog-cancel" hidden>候補取得を中止</button>
+<div id="filter-tags"></div>
+</fieldset><p id="filter-progress" role="status"></p>
+<button id="filter-capabilities-retry" hidden>共有設定を再取得</button>
+</div>
+<footer><button id="filter-clear">クリア</button><button id="filter-apply">適用</button></footer>
 </dialog>
 <script>
 const $ = selector => document.querySelector(selector)
 const viewer = $('dialog'), stage = $('#stage'), more = $('#more')
-const message = $('[role=status]')
+const message = $('body > p[role=status]')
 const levels = []
 let level, index = 0, display = 0, closing = false
 let active, neighbor, timer, start
+let panelDraft, panelCatalog, pendingApply, panelTicket = 0, catalogTicket = 0
+const panel = $('#filter-panel')
 const recent = new Map()
 history.scrollRestoration = 'manual'
 
@@ -76,6 +122,13 @@ function chip(tag, short) {
   el.style.backgroundColor = color
   el.style.color = .299*r+.587*g+.114*b >= 150 ? '#111827' : '#fff'
   el.textContent = short ? Array.from(tag.name).slice(0,2).join('') : tag.name
+  if (!short && tag.id && !tag.disabled) {
+    el.setAttribute('role','button')
+    if(tag.category_name) el.title=tag.category_name
+    el.tabIndex = 0
+    el.onclick = () => openFilters(tag)
+    el.onkeydown = e => {if (e.key==='Enter' || e.key===' ') {e.preventDefault();openFilters(tag)}}
+  }
   return el
 }
 
@@ -104,8 +157,9 @@ function render(item) {
   img.loading = 'lazy'
   img.fetchPriority = 'low'
   img.alt = '読み込み失敗'
-  img.src = 'thumb/'+item.id
+  if (!item.unavailable) img.src = 'thumb/'+item.id
   tile.prepend(img)
+  if (item.location) {const location=document.createElement('small');location.textContent=item.location;tile.append(location)}
   if (item.tags?.length) {
     const stack = document.createElement('span')
     stack.className = 'badges'
@@ -118,6 +172,7 @@ function render(item) {
 function enter(folder) {
   if (level) {
     level.scroll = scrollY
+    for (const other of levels.slice(level.depth+1)) if (other.search) cancelSearch(other)
     levels.length = level.depth+1
     history.pushState({depth:levels.length},'')
   }
@@ -128,7 +183,17 @@ function enter(folder) {
 
 function mount(next) {
   invalidate()
-  level?.controller?.abort()
+  if (level?.search && level !== next) {
+    level.size = $('#size').value
+    abortRecovery(level)
+    if (level.searchStatus !== 'complete') cancelSearch(level)
+    if (!next.search) setSize(level.originSize)
+  }
+  if (next.search) setSize(next.size || next.originSize)
+  if (level) {
+    level.controller?.abort()
+    level.pending=null
+  }
   level = next
   level.photos = []
   badges.disconnect()
@@ -137,6 +202,7 @@ function mount(next) {
     if (d) $('nav').append('›')
     button($('nav'), levels[d].folder.name, () => {
       if (d !== level.depth) return history.go(d-level.depth)
+      if (level.search) return
       const fresh = {depth:d,folder:level.folder,items:[],cursor:0,more:true,scroll:0}
       levels[d] = fresh
       mount(fresh)
@@ -145,27 +211,63 @@ function mount(next) {
   level.items.forEach(render)
   controls()
   window.scrollTo(0,level.scroll)
-  if (!level.items.length && level.more) load()
+  if (level.search) {
+    renderSearchInfo()
+    if (!level.job && level.searchStatus === 'new') beginSearch(level,level.rescan)
+    else if (level.searchStatus === 'complete' && !level.items.length && level.more) load()
+  } else {
+    $('#search-info').hidden = true
+    if (!level.items.length && level.more) load()
+  }
 }
 
 function controls() {
-  more.hidden = !level.more || !!level.pending
-  more.textContent = level.failed ? '再試行' : '続きを表示'
-  message.textContent = level.failed ? '読み込めません。PCの共有状態を確認してください。'
-    : level.pending ? '読み込み中…' : level.items.length ? '' : '表示できる項目がありません'
+  const recovering=!!level.recovery
+  more.hidden = !level.more || !!level.pending || !!level.search && level.searchStatus !== 'complete'
+  more.disabled = recovering
+  more.textContent = level.expired ? '期限切れ：同じ条件で再検索' : level.failed ? '再試行' : '続きを表示'
+  message.textContent = level.expired ? '検索結果の有効期限が切れました。同じ条件で再検索できます。'
+    : level.failed ? '読み込めません。PCの共有状態を確認してください。'
+    : level.search && level.searchStatus !== 'complete' ? '' : level.pending ? '読み込み中…' : level.items.length ? '' : '表示できる項目がありません'
   $('#failure').hidden = !level.failed
-  $('#prev').disabled = index === 0
-  $('#next').disabled = index+1 >= level.photos.length && !level.more
+  $('#failure-message').textContent = recovering ? '検索結果を再取得中…'
+    : level.expired ? '検索結果の有効期限が切れました。' : '続きの読み込みに失敗しました。'
+  $('#retry').textContent = level.expired ? '同じ条件で再検索' : '再試行'
+  $('#retry').disabled = recovering
+  $('#recover-cancel').hidden = !recovering
+  $('#prev').disabled = recovering || (index === 0 && !level.previous)
+  $('#next').disabled = recovering || (index+1 >= level.photos.length && !level.more)
+  $('#search-before').hidden = !level.search || !level.previous
+  $('#search-before').disabled = recovering || !!level.pending
+  $('#resume-notice').textContent = level.recoveryNotice || ''
+}
+
+class ExpiredSearch extends Error {}
+async function readPage(url,signal) {
+  const response=await fetch(url,{signal})
+  if (response.status===410) {
+    const data=await response.json().catch(()=>null)
+    if (data?.error==='search_expired') throw new ExpiredSearch()
+  }
+  if (!response.ok) throw Error()
+  return response.json()
+}
+function pageFailed(current,error) {
+  current.failed=true
+  if (current.search && error instanceof ExpiredSearch) {
+    current.expired=true
+    renderSearchInfo()
+  }
 }
 
 function load() {
   if (level.pending) return level.pending
-  if (!level.more) return Promise.resolve(false)
+  if (level.recovery || level.expired || !level.more || level.search && level.searchStatus !== 'complete') return Promise.resolve(false)
   const current = level
   current.failed = false
-  current.controller = new AbortController()
-  current.pending = fetchPage(current,current.controller.signal).finally(() => {
-    current.pending = null
+  const controller=current.controller=new AbortController()
+  current.pending = fetchPage(current,controller.signal).finally(() => {
+    if (current.controller===controller) current.pending = null
     if (current === level) controls()
   })
   controls()
@@ -174,19 +276,62 @@ function load() {
 
 async function fetchPage(current,signal) {
   try {
-    const response = await fetch('list/'+current.folder.id+'/'+current.cursor,{signal})
-    if (!response.ok) throw Error()
-    const page = await response.json()
+    const url = current.search ? 'search/'+current.job+'/page/'+current.cursor : 'list/'+current.folder.id+'/'+current.cursor
+    const page = await readPage(url,signal)
     if (current !== level || signal.aborted) return false
+    if (current.search) {
+      current.lastTouch=performance.now()
+      if (!current.items.length) current.previous=page.previous || null
+    }
     current.items.push(...page.items)
     page.items.forEach(render)
     current.cursor = page.next
     current.more = page.more
     return true
-  } catch {
-    if (current === level && !signal.aborted) current.failed = true
+  } catch (error) {
+    if (current === level && !signal.aborted) pageFailed(current,error)
     return false
   }
+}
+
+function rebuildPhotos(current,selectedId=null) {
+  current.photos=[]
+  badges.disconnect()
+  $('#grid').replaceChildren()
+  current.items.forEach(render)
+  if (selectedId) {
+    const i=current.photos.findIndex(item=>item.id===selectedId)
+    if (i>=0) index=current.last=i
+  }
+}
+async function earlier() {
+  const current=level
+  if (!current.previous || current.pending || current.recovery || current.expired) return false
+  current.backAdvance=true
+  current.failed=false
+  const controller=current.controller=new AbortController()
+  current.pending=(async()=>{
+    try {
+      const page=await readPage('search/'+current.job+'/page/'+current.previous,controller.signal)
+      if (current!==level || controller.signal.aborted) return false
+      const selected=current.photos[index]?.id
+      current.items=[...page.items,...current.items]
+      current.previous=page.previous || null
+      current.lastTouch=performance.now()
+      rebuildPhotos(current,selected)
+      if (!viewer.open) window.scrollTo(0,0)
+      current.backAdvance=false
+      return true
+    } catch(error) {
+      if (current===level && !controller.signal.aborted) pageFailed(current,error)
+      return false
+    } finally {
+      if (current.controller===controller) current.pending=null
+      if (current===level) controls()
+    }
+  })()
+  controls()
+  return current.pending
 }
 
 function invalidate() {
@@ -299,7 +444,7 @@ async function preview(item,direction) {
   present(img,item,'high')
   status.textContent = ''
   const adjacent = level.photos[index+direction]
-  if (!adjacent || recent.get(adjacent.id)?.img || navigator.connection?.saveData) return
+  if (!adjacent || adjacent.unavailable || recent.get(adjacent.id)?.img || navigator.connection?.saveData) return
   timer = setTimeout(()=>{
     if (active !== task || document.hidden) return
     neighbor = request(adjacent,true)
@@ -308,10 +453,16 @@ async function preview(item,direction) {
 }
 
 async function show(i, restore=false) {
-  if (i < 0 || closing || (i >= level.photos.length && !level.more)) return
+  if (closing || level.recovery || (i < 0 && !level.previous) || (i >= level.photos.length && !level.more)) return
   const current = level
   const ticket = ++display
+  current.backAdvance = i < 0 && !!current.previous
   current.advance = i === current.photos.length && current.more
+  if (current.backAdvance) {
+    if (!await earlier() || ticket !== display || !viewer.open) return
+    i=index-1
+    current.backAdvance=false
+  }
   if (current.advance) {
     if (!await load() || ticket !== display || !viewer.open) return
   }
@@ -324,24 +475,29 @@ async function show(i, restore=false) {
   }
   index = i
   level.last = i
+  if(!restore) touchViewedSearch(current)
   $('#caption').textContent = item.name
+  $('#photo-location').textContent = item.location || ''
   $('#tags').replaceChildren(...(item.tags||[]).map(t=>chip(t,false)))
   $('#tags').scrollTop = 0
   controls()
-  preview(item,direction)
+  if (item.unavailable) {invalidate();stage.replaceChildren();$('#quality').textContent='写真を取得できません。再走査してください';$('#again').hidden=true}
+  else preview(item,direction)
 }
 
 function closeView() {
   if (closing || !viewer.open) return
   closing = true
+  abortRecovery(level)
   invalidate()
   history.back()
 }
 
 function dismiss() {
+  abortRecovery(level)
   invalidate()
   closing = false
-  level.advance = false
+  level.advance = level.backAdvance = false
   viewer.close()
   stage.replaceChildren()
   $('#tags').replaceChildren()
@@ -349,25 +505,38 @@ function dismiss() {
 }
 
 window.addEventListener('popstate',({state})=>{
-  if (viewer.open) dismiss()
+  if (panel.open && !state?.filter) {
+    panel.close()
+    panelTicket++
+    cancelCatalog()
+  }
+  if (pendingApply && state?.view) {
+    history.back()
+    return
+  }
+  if (viewer.open && !(state?.view && state?.depth === level.depth)) dismiss()
   const target = levels[Math.max(0,state?.depth||0)] || levels[0]
   if (target !== level) {
     level.scroll = scrollY
     mount(target)
   }
-  if (state?.view && target.photos[target.last]) show(target.last,true)
-  else if (state?.view || state?.depth >= levels.length) history.replaceState({depth:target.depth},'')
+  if (state?.view && !viewer.open && target.photos[target.last]) show(target.last,true)
+  else if (state?.view && !viewer.open || state?.depth >= levels.length) history.replaceState({depth:target.depth},'')
+  if (pendingApply && !state?.filter && !state?.view) {
+    const plan=pendingApply;pendingApply=null;applySearch(plan)
+  } else if (state?.filter && !panel.open) openFilters(null,true)
 })
 
 // One spare top entry per visit, armed only by a real interaction.
 function guard() {
-  if (level.depth || history.state?.guarded || viewer.open) return
+  if (level.depth || history.state?.guarded || viewer.open || panel.open) return
   history.replaceState({depth:-1},'')
   history.pushState({depth:0,guarded:true},'')
 }
 document.addEventListener('click',guard,{capture:true})
 $('#again').onclick = () => preview(level.photos[index],1)
-$('#retry').onclick = () => level.advance ? show(index+1) : load()
+$('#retry').onclick = () => level.expired ? recoverSearch() : level.backAdvance ? show(index-1) : level.advance ? show(index+1) : load()
+$('#recover-cancel').onclick = () => abortRecovery(level,true)
 stage.ontouchstart = e => { start = e.touches.length === 1 ? e.touches[0] : null }
 stage.ontouchend = e => {
   if (!start || window.visualViewport?.scale > 1) return
@@ -380,11 +549,436 @@ $('#prev').onclick = () => show(index-1)
 $('#next').onclick = () => show(index+1)
 $('#close').onclick = closeView
 viewer.oncancel = event => {event.preventDefault(); closeView()}
-$('#size').onchange = e => $('#grid').style.setProperty('--size',e.target.value)
-more.onclick = load
+function setSize(size) {$('#size').value=size;$('#grid').style.setProperty('--size',size)}
+$('#size').onchange = e => setSize(e.target.value)
+more.onclick = () => level.expired ? recoverSearch() : load()
 new IntersectionObserver(entries => {
-  if (entries[0].isIntersecting && !level.failed && level.more && !viewer.open) load()
+  if (entries[0].isIntersecting && !level.failed && !level.recovery && level.more && !viewer.open && (!level.search || level.searchStatus==='complete')) load()
 }, {rootMargin:'400px'}).observe(more)
+// A search generation is independent of the folder-level history and other
+// browser clients. Polling never blocks the ordinary image request workers.
+const emptyConditions = () => ({include:[],exclude:[],logic:'and',untagged:false,favorite:'all',posted:'all',name:''})
+const scopeNames = {current:'現在のフォルダ',descendants:'現在のフォルダ以下',all:'すべての写真置き場'}
+const delay = ms => new Promise(resolve=>setTimeout(resolve,ms))
+async function jsonRequest(url, body) {
+  const response = await fetch(url, body === undefined ? undefined : {
+    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)
+  })
+  if (!response.ok) throw Error()
+  return response.json()
+}
+function releaseJob(id) {
+  if (id) fetch('search/'+id+'/cancel',{method:'POST'}).catch(()=>{})
+}
+function cancelCatalog() {
+  catalogTicket++
+  releaseJob(panelCatalog)
+  panelCatalog=null
+}
+function setPanelFields(c) {
+  $('#filter-name').value=c.name
+  $('#filter-logic').value=c.logic
+  $('#filter-untagged').checked=c.untagged
+  $('#filter-favorite').value=c.favorite
+  $('#filter-posted').value=c.posted
+}
+function readPanelFields() {
+  const c=panelDraft.conditions
+  c.name=$('#filter-name').value
+  c.logic=$('#filter-logic').value
+  c.untagged=$('#filter-untagged').checked
+  c.favorite=$('#filter-favorite').value
+  c.posted=$('#filter-posted').value
+  panelDraft.scope=$('#filter-scope').value
+}
+// A label retained from a previous scope is not a candidate. It can be
+// removed, but cannot be selected again until the new scope's catalog confirms its ID.
+function retainedTags(used=new Set()) {
+  const c=panelDraft.conditions
+  return panelDraft.tags.filter(t=>!used.has(t.id) &&
+    (c.include.includes(t.id)||c.exclude.includes(t.id))).map(t=>({...t,available:false}))
+}
+function renderCatalog() {
+  const c=panelDraft.conditions
+  const target=$('#filter-tags')
+  target.replaceChildren()
+  panelDraft.tags=panelDraft.tags.filter(t=>t.available!==false ||
+    c.include.includes(t.id)||c.exclude.includes(t.id))
+  let previous, section
+  for (const tag of panelDraft.tags) {
+    const available=tag.available!==false
+    const category=available ? tag.category || '' : null
+    if (category!==previous) {
+      section=document.createElement('article');target.append(section)
+      const heading=document.createElement('strong')
+      heading.textContent=available ? tag.category_name || 'カテゴリなし' : '選択済み（候補未確認・解除のみ）'
+      if (!available) section.className='retained'
+      section.append(heading);previous=category
+    }
+    const row=document.createElement('div');section.append(row)
+    const label=document.createElement('span')
+    label.textContent=available ? tag.name : (tag.category_name || 'カテゴリなし')+'：'+tag.name
+    row.append(label)
+    for (const [key,name,other] of [['include','含む','exclude'],['exclude','除外','include']]) {
+      const l=document.createElement('label'), box=document.createElement('input')
+      box.type='checkbox';box.checked=c[key].includes(tag.id)
+      box.disabled=(!available && !box.checked) || c[other].includes(tag.id) || key==='include' && c.untagged
+      box.onchange=()=>{
+        // A detached checkbox from an older render cannot add a condition.
+        if (c!==panelDraft.conditions || !target.contains(box)) return
+        if (box.checked) c[key].push(tag.id)
+        else c[key]=c[key].filter(id=>id!==tag.id)
+        renderCatalog()
+      }
+      l.append(box,name);row.append(l)
+    }
+  }
+  $('#filter-untagged').disabled=c.include.length>0
+}
+function openFilters(tag=null, restore=false) {
+  if (panel.open) return
+  const source=level.search ? level.origin : level
+  const c=structuredClone(level.search ? level.plan.conditions : emptyConditions())
+  panelDraft={scope:level.search ? level.plan.scope : source.depth ? 'current':'all',
+              folder:source.folder.id,conditions:c,tags:level.search ? [...(level.catalog||[])]:[],
+              capabilities:null,notice:''}
+  if (tag && !c.untagged && !c.exclude.includes(tag.id) && !c.include.includes(tag.id)) {
+    c.include.push(tag.id)
+    if (!panelDraft.tags.some(t=>t.id===tag.id)) panelDraft.tags.push({...tag,available:false})
+  } else if (tag && c.exclude.includes(tag.id)) {
+    // Do not silently discard the existing exclusion.
+    panelDraft.notice='除外指定済みのタグです。変更する場合は除外を外してください。'
+  } else if (tag && c.untagged) {
+    panelDraft.notice='タグ未設定のみが有効です。含める場合は解除してください。'
+  }
+  if (!restore) history.pushState({...history.state,filter:true},'')
+  $('#filter-scope').querySelector('[value=current]').disabled=!source.depth
+  $('#filter-scope').querySelector('[value=descendants]').disabled=!source.depth
+  $('#filter-scope').value=panelDraft.scope
+  setPanelFields(c)
+  renderCatalog()
+  $('#filter-catalog').disabled=true
+  $('#filter-catalog-cancel').hidden=true
+  $('#filter-tag-options').hidden=true
+  $('#filter-statuses').hidden=true
+  $('#filter-apply').disabled=true
+  panel.showModal()
+  loadCapabilities()
+}
+async function loadCapabilities() {
+  const ticket=++panelTicket
+  panelDraft.capabilities=null
+  $('#filter-apply').disabled=true
+  $('#filter-capabilities-retry').hidden=true
+  $('#filter-progress').textContent='共有設定を確認中…'
+  try {
+    const capabilities=await jsonRequest('search/capabilities')
+    if (ticket!==panelTicket || !panel.open) return
+    if (typeof capabilities?.tags!=='boolean' || typeof capabilities.statuses!=='boolean') throw Error()
+    // Scope and filename can be edited during the request. Keep the latest
+    // values; permissions are session-wide and independent of tag enumeration.
+    readPanelFields()
+    const c=panelDraft.conditions
+    if (!capabilities.tags) {
+      c.include=[];c.exclude=[];c.untagged=false;panelDraft.tags=[]
+    }
+    if (!capabilities.statuses) {c.favorite='all';c.posted='all'}
+    panelDraft.capabilities=capabilities
+    setPanelFields(c);renderCatalog()
+    $('#filter-tag-options').hidden=!capabilities.tags
+    $('#filter-statuses').hidden=!capabilities.statuses
+    $('#filter-catalog').disabled=!capabilities.tags
+    $('#filter-apply').disabled=false
+    $('#filter-progress').textContent=capabilities.tags ? panelDraft.notice : ''
+  } catch {
+    if (ticket!==panelTicket || !panel.open) return
+    $('#filter-progress').textContent='共有設定を取得できません。再試行してください。'
+    $('#filter-capabilities-retry').hidden=false
+  }
+}
+async function catalog() {
+  if (!panel.open || !panelDraft.capabilities?.tags) return
+  cancelCatalog()
+  readPanelFields()
+  const ticket=catalogTicket
+  $('#filter-catalog-cancel').hidden=false
+  $('#filter-catalog').disabled=true
+  try {
+    const {job}=await jsonRequest('search/start',{scope:panelDraft.scope,folder:panelDraft.folder,catalog:true})
+    if (ticket!==catalogTicket || !panel.open) {releaseJob(job);return}
+    panelCatalog=job
+    for (;;) {
+      const data=await jsonRequest('search/'+job+'/status')
+      if (ticket!==catalogTicket || !panel.open) return
+      if (data.status==='complete') {
+        const used=new Set(data.tags.map(t=>t.id))
+        panelDraft.tags=[...data.tags,...retainedTags(used)]
+        renderCatalog()
+        $('#filter-progress').textContent=data.incomplete ? '一部未検索。候補取得完了。':'候補取得完了'
+        return
+      }
+      if (data.status==='failed'||data.status==='cancelled') throw Error()
+      $('#filter-progress').textContent=`候補取得中: ${data.folders}フォルダ / ${data.photos}枚`
+      await delay(200)
+    }
+  } catch {
+    if (ticket===catalogTicket && panel.open) $('#filter-progress').textContent='候補取得に失敗しました。再試行できます。'
+  } finally {
+    if (ticket===catalogTicket) {
+      releaseJob(panelCatalog);panelCatalog=null
+      $('#filter-catalog-cancel').hidden=true
+      $('#filter-catalog').disabled=false
+    }
+  }
+}
+function closeFilters() {if(panel.open) history.back()}
+function copyPlan() {
+  readPanelFields()
+  return {scope:panelDraft.scope,folder:panelDraft.folder,conditions:structuredClone(panelDraft.conditions),labels:[...panelDraft.tags]}
+}
+function applySearch(plan, rescan=false) {
+  if (level.search) {
+    cancelSearch(level)
+    const next={depth:level.depth,folder:level.folder,search:true,origin:level.origin,
+      originSize:level.originSize,size:$('#size').value,plan,items:[],cursor:0,more:false,
+      searchStatus:'new',count:null,catalog:plan.labels||level.catalog||[],scroll:0,rescan}
+    levels[next.depth]=next
+    mount(next)
+    return
+  }
+  const origin=level
+  origin.scroll=scrollY
+  for (const other of levels.slice(origin.depth+1)) if (other.search) cancelSearch(other)
+  levels.length=origin.depth+1
+  const next={depth:levels.length,folder:{id:'search',name:'検索結果'},items:[],cursor:0,
+              more:false,scroll:0,search:true,origin,originSize:$('#size').value,plan,searchStatus:'new',catalog:plan.labels||[]}
+  levels.push(next)
+  history.pushState({depth:next.depth,search:true},'')
+  mount(next)
+}
+function cancelSearch(current) {
+  abortRecovery(current)
+  current.searchTicket=(current.searchTicket||0)+1
+  releaseJob(current.job);current.job=null
+  current.searchStatus='cancelled'
+  current.items=[];current.photos=[];current.more=false;current.cursor=0
+  current.controller?.abort()
+}
+async function beginSearch(current, rescan=false) {
+  const ticket=current.searchTicket=(current.searchTicket||0)+1
+  current.searchStatus='running';current.count=null;current.progress=''
+  renderSearchInfo()
+  try {
+    const {job}=await jsonRequest('search/start',{scope:current.plan.scope,folder:current.plan.folder,conditions:current.plan.conditions,rescan})
+    if (current!==level || ticket!==current.searchTicket) {releaseJob(job);return}
+    current.job=job
+    for (;;) {
+      const data=await jsonRequest('search/'+job+'/status')
+      if (current!==level || ticket!==current.searchTicket) return
+      if (data.status==='complete') {
+        current.searchStatus='complete';current.count=data.count;current.incomplete=data.incomplete
+        current.lastTouch=performance.now()
+        const used=new Set(data.tags.map(t=>t.id))
+        const selected=[...current.plan.conditions.include,...current.plan.conditions.exclude]
+        current.catalog=[...data.tags,...(current.plan.labels||[]).filter(t=>selected.includes(t.id)&&!used.has(t.id)).map(t=>({...t,available:false}))]
+        current.more=data.count>0
+        renderSearchInfo();controls()
+        if (current.more) await load()
+        return
+      }
+      if (data.status==='cancelled'||data.status==='failed') throw Error()
+      current.progress=`${data.folders}フォルダ / ${data.photos}枚を確認${data.stage==='filter'?'・条件判定中':''}`
+      renderSearchInfo()
+      await delay(200)
+    }
+  } catch {
+    if (current===level && ticket===current.searchTicket) {
+      releaseJob(current.job);current.job=null;current.searchStatus='failed';renderSearchInfo();controls()
+    }
+  }
+}
+// Expiration recovery commits a new generation only after locating the old
+// photo in the new result and obtaining the needed page(s). Old displayed
+// pixels remain available while the asynchronous search is in progress.
+// Only active photo navigation renews its own result's idle deadline. No
+// background heartbeat, no other-client extension and no catalog payload.
+function touchViewedSearch(current) {
+  if (!current.search || !current.job || current.expired || current.recovery ||
+      performance.now()-(current.lastTouch||0)<60000) return
+  current.lastTouch=performance.now()
+  const job=current.job
+  // A failure here doesn't interrupt browsing already loaded photos. The
+  // next page request distinguishes expiration from a stopped share.
+  fetch('search/'+job+'/touch').catch(()=>{})
+}
+function abortRecovery(current,announce=false) {
+  const operation=current?.recovery
+  if (!operation) return
+  current.recovery=null
+  operation.controller.abort()
+  releaseJob(operation.job)
+  operation.job=null
+  if (current===level) {
+    if (announce) current.recoveryNotice='再検索を中止しました'
+    renderSearchInfo();controls()
+  }
+}
+async function recoverSearch() {
+  const current=level
+  if (!current.search || !current.expired || current.recovery || closing) return
+  const wasViewer=viewer.open
+  const action=current.backAdvance?'previous':current.advance?'next':'page'
+  const anchor=current.photos[wasViewer?index:action==='previous'?0:current.photos.length-1]?.id
+  const operation={controller:new AbortController(),job:null}
+  const signal=operation.controller.signal
+  current.recovery=operation
+  current.recoveryNotice=''
+  const valid=()=>current===level && current.recovery===operation && !signal.aborted &&
+    (!wasViewer || viewer.open && !closing)
+  const check=()=>{if(!valid())throw Error()}
+  renderSearchInfo();controls()
+  try {
+    // Don't abort the POST itself: the late response contains the job ID
+    // needed to release a search if the user navigates away during startup.
+    const {job}=await jsonRequest('search/start',{scope:current.plan.scope,
+      folder:current.plan.folder,conditions:current.plan.conditions})
+    operation.job=job
+    check()
+    let data
+    for (;;) {
+      data=await readPage('search/'+job+'/status',signal)
+      check()
+      if (data.status==='complete')break
+      if (data.status==='failed'||data.status==='cancelled')throw Error()
+      await delay(200)
+      check()
+    }
+    const found=anchor ? await readPage('search/'+job+'/locate/'+anchor,signal)
+      : {found:false,cursor:'0',index:0}
+    check()
+    let page=await readPage('search/'+job+'/page/'+found.cursor,signal)
+    check()
+    let resolved=found.found && page.items[found.index]?.id===anchor &&
+      !page.items[found.index]?.unavailable
+    if (!resolved && found.cursor!=='0') {
+      page=await readPage('search/'+job+'/page/0',signal)
+      check()
+    }
+    let items=[...page.items], target=resolved?found.index:Math.max(0,items.findIndex(item=>!item.unavailable))
+    let previous=page.previous || null, next=page.next || null
+    let notice=anchor&&!resolved?(data.count?'元の写真は見つかりません。新しい結果の先頭を表示します。':'元の写真は見つかりません。該当する写真は0件です。'):''
+    if (resolved && (action==='next' || action==='page')) {
+      if (next && (action==='page' || target+1===items.length)) {
+        const following=await readPage('search/'+job+'/page/'+next,signal)
+        check()
+        items.push(...following.items)
+        next=following.next || null
+      }
+      if (action==='next') {
+        if (target+1<items.length)target++
+        else notice='元の写真が検索結果の最後です。'
+      }
+    } else if (resolved && action==='previous') {
+      if (previous && (target===0 || !wasViewer)) {
+        const preceding=await readPage('search/'+job+'/page/'+previous,signal)
+        check()
+        items=[...preceding.items,...items]
+        previous=preceding.previous || null
+        target+=preceding.items.length
+      }
+      if (wasViewer && target>0)target--
+    }
+    check()
+    current.job=job
+    operation.job=null
+    current.recovery=null
+    current.expired=false
+    current.failed=false
+    current.advance=current.backAdvance=false
+    current.items=items
+    current.cursor=next
+    current.more=!!next
+    current.previous=previous
+    current.count=data.count
+    current.lastTouch=performance.now()
+    current.incomplete=data.incomplete
+    const used=new Set(data.tags.map(t=>t.id))
+    const selected=[...current.plan.conditions.include,...current.plan.conditions.exclude]
+    current.catalog=[...data.tags,...(current.plan.labels||[]).filter(t=>selected.includes(t.id)&&!used.has(t.id))
+      .map(t=>({...t,available:false}))]
+    current.recoveryNotice=notice
+    current.searchStatus='complete'
+    rebuildPhotos(current)
+    index=current.last=target
+    renderSearchInfo();controls()
+    if (wasViewer) {
+      if (items.length) await show(target,true)
+      else closeView()
+    } else {
+      $('#grid').children[target]?.scrollIntoView({block:'nearest'})
+    }
+  } catch {
+    releaseJob(operation.job)
+    if (current===level && current.recovery===operation) {
+      current.recovery=null
+      current.recoveryNotice='同じ条件での再検索に失敗しました。再試行できます。'
+      renderSearchInfo();controls()
+    }
+  }
+}
+
+function renderSearchInfo() {
+  if (!level.search) return
+  $('#search-info').hidden=false
+  const c=level.plan.conditions
+  const summary=scopeNames[level.plan.scope]+'：'
+  const text=level.recovery ? '検索結果を再取得中…' : level.expired ? '検索結果の有効期限が切れました'+(level.recoveryNotice?'・'+level.recoveryNotice:'') : level.searchStatus==='complete' ? `${level.count}件${level.incomplete?'（一部未検索）':''}${level.recoveryNotice?'・'+level.recoveryNotice:''}`
+    : level.searchStatus==='failed' ? '検索失敗。再試行できます'
+    : level.searchStatus==='cancelled' ? '検索中止' : '検索中… '+(level.progress||'')
+  $('#search-summary').textContent=summary+text
+  $('#search-cancel').hidden=level.searchStatus!=='running' && !level.recovery
+  $('#search-retry').hidden=!!level.recovery || (!level.expired && !['failed','cancelled'].includes(level.searchStatus))
+  $('#search-retry').textContent=level.expired?'同じ条件で再検索':'再試行'
+  const chips=$('#search-chips');chips.replaceChildren()
+  function removable(name,update) {
+    button(chips,name+' ×',()=>{const plan=structuredClone(level.plan);update(plan.conditions);applySearch(plan)})
+  }
+  for (const [key,label] of [['include','含む'],['exclude','除外']]) {
+    for (const id of c[key]) {
+      const tag=level.catalog?.find(t=>t.id===id)
+      removable(label+(key==='include'&&c.include.length>1?'('+c.logic.toUpperCase()+')':'')+': '+(tag?.name||id),x=>x[key]=x[key].filter(v=>v!==id))
+    }
+  }
+  if(c.untagged) removable('タグ未設定',x=>x.untagged=false)
+  if(c.name) removable('ファイル名: '+c.name,x=>x.name='')
+  if(c.favorite!=='all') removable(c.favorite==='yes'?'お気に入り':'お気に入り以外',x=>x.favorite='all')
+  if(c.posted!=='all') removable(c.posted==='yes'?'投稿済み':'未投稿',x=>x.posted='all')
+}
+$('#filter').onclick=()=>openFilters()
+$('#filter-close').onclick=closeFilters
+panel.oncancel=e=>{e.preventDefault();closeFilters()}
+$('#filter-apply').onclick=()=>{pendingApply=copyPlan();closeFilters()}
+$('#filter-capabilities-retry').onclick=loadCapabilities
+$('#filter-clear').onclick=()=>{panelDraft.conditions=emptyConditions();setPanelFields(panelDraft.conditions);renderCatalog()}
+$('#filter-untagged').onchange=e=>{panelDraft.conditions.untagged=e.target.checked;renderCatalog()}
+$('#filter-scope').onchange=()=>{
+  cancelCatalog();readPanelFields()
+  panelDraft.tags=retainedTags()
+  renderCatalog()
+  panelDraft.notice='タグ候補を取得してください'
+  // Do not overwrite the capability request's loading/error message.
+  if (panelDraft.capabilities?.tags) $('#filter-progress').textContent=panelDraft.notice
+  $('#filter-catalog').disabled=!panelDraft.capabilities?.tags
+  $('#filter-catalog-cancel').hidden=true
+}
+$('#filter-catalog').onclick=catalog
+$('#filter-catalog-cancel').onclick=()=>{cancelCatalog();$('#filter-catalog').disabled=false;$('#filter-catalog-cancel').hidden=true;$('#filter-progress').textContent='候補取得を中止しました'}
+$('#search-end').onclick=()=>{cancelSearch(level);history.back()}
+$('#search-cancel').onclick=()=>{if(level.recovery)abortRecovery(level,true);else cancelSearch(level);renderSearchInfo();controls()}
+$('#search-retry').onclick=()=>level.expired?recoverSearch():applySearch(level.plan)
+$('#search-before').onclick=()=>{if(level.expired){level.backAdvance=true;recoverSearch()}else earlier()}
+$('#search-rescan').onclick=()=>applySearch(level.plan,true)
+
 history.replaceState({depth:0},'')
 enter({id:'roots',name:'写真置き場'})
 </script>

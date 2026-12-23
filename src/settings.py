@@ -75,6 +75,11 @@ SLIDESHOW_TRANSITION_MODES = {
 PHOTO_EDITORIAL_FONT_SIZE_MIN = 8
 PHOTO_EDITORIAL_FONT_SIZE_MAX = 24
 PHOTO_EDITORIAL_FONT_SIZE_DEFAULT = 9
+MOBILE_DEFAULT_PORT = 48327
+MOBILE_PORT_MIN = 1024
+MOBILE_PORT_MAX = 65535
+MOBILE_EDGES = ("1280", "1920", "3840")
+MOBILE_DEFAULT_EDGE = "1920"
 
 
 @dataclass
@@ -182,12 +187,56 @@ class AppSettings:
         )
 
     def mobile_options(self) -> tuple[int, str]:
-        return (self._settings.value("mobile/port", 8080, int),
-                self._settings.value("mobile/edge", "1920", str))
+        raw = self._settings.value("mobile/port", MOBILE_DEFAULT_PORT)
+        # QSettings may return either an int or its INI string representation.
+        # Do not let QSpinBox silently clamp invalid values.
+        port = MOBILE_DEFAULT_PORT
+        if type(raw) is int or isinstance(raw, str) and raw.isascii() and raw.isdecimal():
+            try:
+                parsed = int(raw)
+                if MOBILE_PORT_MIN <= parsed <= MOBILE_PORT_MAX:
+                    port = parsed
+            except ValueError:
+                pass
+        edge = self._settings.value("mobile/edge", MOBILE_DEFAULT_EDGE, str)
+        return port, edge if edge in MOBILE_EDGES else MOBILE_DEFAULT_EDGE
 
     def set_mobile_options(self, port: int, edge: str) -> None:
         self._settings.setValue("mobile/port", port)
         self._settings.setValue("mobile/edge", edge)
+
+    def mobile_permissions(self) -> tuple[bool, bool]:
+        def enabled(key):
+            value = self._settings.value(key, False)
+            # Invalid values must never grant permission. INI stores booleans
+            # as strings across process restarts.
+            return value is True or type(value) is int and value == 1 or (
+                isinstance(value, str) and value.lower() in ("true", "1")
+            )
+        return enabled("mobile/tags"), enabled("mobile/statuses")
+
+    def mobile_target(self) -> tuple[str, str] | None:
+        if not (self._settings.contains("mobile/nic") or self._settings.contains("mobile/ipv4")):
+            return None
+        # Even malformed/partial saved history is not a first-time setup.
+        return (self._settings.value("mobile/nic", "", str),
+                self._settings.value("mobile/ipv4", "", str))
+
+    def set_mobile_share_options(self, port: int, edge: str, nic: str, ipv4: str,
+                                 tags: bool, statuses: bool) -> bool:
+        # QSettings remembers the first error for the lifetime of an instance.
+        # Use a fresh writer for this operation (the same INI/cache), not a
+        # replacement for the application's settings object. Pending unrelated
+        # keys are retained by QSettings' normal atomic INI sync.
+        writer = QSettings(self._settings.fileName(), self._settings.format())
+        writer.setValue("mobile/port", port)
+        writer.setValue("mobile/edge", edge)
+        writer.setValue("mobile/nic", nic)
+        writer.setValue("mobile/ipv4", ipv4)
+        writer.setValue("mobile/tags", tags)
+        writer.setValue("mobile/statuses", statuses)
+        writer.sync()
+        return writer.status() == QSettings.Status.NoError
 
     def root_folders(self) -> list[Path]:
         values = self._settings.value("root_folders", [], list)
