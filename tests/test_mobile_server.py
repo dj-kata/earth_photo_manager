@@ -57,7 +57,7 @@ class MobileServerTests(unittest.TestCase):
         self.assertEqual(len(page["items"]), PAGE)
         self.assertEqual(page["items"][0]["name"], "動物")
         self.assertEqual(self.listing(page["items"][0]["id"])["items"], [])
-        self.assertEqual(len(self.listing(self.key, PAGE)["items"]), 1)
+        self.assertEqual(len(self.listing(self.key, page["next"])["items"]), 1)
 
     @patch("src.thumbnail_cache._save_windows_shell_thumbnail", return_value=False)
     def test_preview_and_cached_thumbnail(self, _shell):
@@ -95,19 +95,28 @@ class MobileServerTests(unittest.TestCase):
         cached = make_thumbnail_path(self.cache, path, path.stat(), 320, 240)
         cached.parent.mkdir(parents=True)
         cached.write_bytes(b"broken")
-        with patch.object(thumbnail_cache, "read_original", wraps=thumbnail_cache.read_original) as read:
+        # Mock.call_args would keep QImageReader and its Windows file handle alive.
+        original = thumbnail_cache.read_original
+        decodes = 0
+
+        def counted(reader):
+            nonlocal decodes
+            decodes += 1
+            return original(reader)
+
+        with patch.object(thumbnail_cache, "read_original", counted):
             with ThreadPoolExecutor(6) as pool:
                 results = list(pool.map(lambda _: self.gallery.image(key, True), range(12)))
-            self.assertEqual(read.call_count, 1)
+            self.assertEqual(decodes, 1)
             self.assertEqual(set(results), {cached.read_bytes()})
-            read.reset_mock()
+            decodes = 0
             other = Gallery([self.root], self.cache, 1920)
             new_key = other.item(self.root, path, False)["id"]
             self.assertEqual(other.image(new_key, True), results[0])
-            read.assert_not_called()
+            self.assertEqual(decodes, 0)
             self.assertTrue(image.scaled(80, 80).save(str(path)))
             self.assertEqual(QImage.fromData(other.image(new_key, True)).width(), 80)
-            self.assertEqual(read.call_count, 1)
+            self.assertEqual(decodes, 1)
 
     def test_pc_generation_and_cache_deletion(self):
         path = self.root / "shared.png"
@@ -202,3 +211,77 @@ class MobileServerTests(unittest.TestCase):
             self.assertIn(b"Earth Photo Manager", self.get(""))
             with self.assertRaises(OSError):
                 MobileServer(interface, port, self.gallery)
+
+    def test_internal_directories(self):
+        from src import app_paths
+        from src.thumbnail_storage import CUSTOM_CACHE_FOLDER
+        with patch.object(app_paths, "app_root", return_value=self.root):
+            cache = self.root / CUSTOM_CACHE_FOLDER
+            ordinary = self.root / "other" / CUSTOM_CACHE_FOLDER
+            ordinary.mkdir(parents=True)
+            photo = self.root / "photo.png"
+            image = QImage(400, 300, QImage.Format.Format_RGB32)
+            image.fill(0xff112233)
+            self.assertTrue(image.save(str(photo)))
+            gallery = Gallery([self.root], cache, 1280)
+            key = gallery.item(self.root, self.root, True)["id"]
+            pid = gallery.item(self.root, photo, False)["id"]
+            for _ in range(2):
+                self.assertTrue(gallery.image(pid, True))
+                self.assertTrue(gallery.image(pid, False))
+                names = [i["name"] for i in gallery.listing(key, 0)["items"]]
+                self.assertNotIn(CUSTOM_CACHE_FOLDER, names)
+                self.assertNotIn("data", names)
+            self.assertEqual(len(list(cache.rglob("*.jpg"))), 1)
+            other = gallery.item(self.root, ordinary.parent, True)["id"]
+            self.assertEqual(gallery.listing(other, 0)["items"][0]["name"], CUSTOM_CACHE_FOLDER)
+            for internal in (app_paths.data_dir(), app_paths.thumbnail_dir(), cache):
+                child = internal / "private"
+                child.mkdir(parents=True)
+                hidden = child / "hidden.jpg"
+                self.assertTrue(image.save(str(hidden)))
+                roots = Gallery([self.root, internal, child], cache, 1280)
+                self.assertEqual(len(roots.listing("roots", 0)["items"]), 1)
+                with self.assertRaises(ValueError):
+                    gallery.listing(gallery.item(self.root, child, True)["id"], 0)
+                for thumb in (True, False):
+                    with self.assertRaises(ValueError):
+                        gallery.image(gallery.item(self.root, hidden, False)["id"], thumb)
+            self.assertEqual(len(list(cache.rglob("*.jpg"))), 2)
+
+    def test_stable_pages(self):
+        a, b = self.root / "A", self.root / "B"
+        a.mkdir()
+        b.mkdir()
+        for i in range(1, 63):
+            (a / f"{i:03}.jpg").touch()
+        folders = self.listing(self.key)["items"]
+        for switch in (True, False):
+            for change in ("delete", "insert", "none"):
+                with self.subTest(switch=switch, change=change):
+                    first = self.listing(folders[0]["id"])
+                    if change == "delete":
+                        (a / "001.jpg").unlink()
+                    if change == "insert":
+                        (a / "000.jpg").touch()
+                    if switch:
+                        self.listing(folders[1]["id"])
+                    second = self.listing(folders[0]["id"], first.get("next", PAGE))
+                    (a / "001.jpg").touch()
+                    (a / "000.jpg").unlink(missing_ok=True)
+                    names = [i["name"] for i in first["items"] + second["items"]]
+                    self.assertEqual(names[59:], ["060.jpg", "061.jpg", "062.jpg"])
+                    self.assertFalse(second["more"])
+
+    def test_cached_page_filters_internal_items_without_rescan(self):
+        cache = self.root / "zz-cache"
+        for i in range(PAGE + 1):
+            (self.root / f"a{i}").mkdir()
+        cache.mkdir()
+        (self.root / "z-last.jpg").touch()
+        gallery = Gallery([self.root], cache, 1280)
+        key = gallery.item(self.root, self.root, True)["id"]
+        first = gallery.listing(key, 0)
+        with patch("src.mobile_server.os.scandir", side_effect=AssertionError("rescanned")):
+            rest = gallery.listing(key, first["next"])
+        self.assertEqual([i["name"] for i in rest["items"]], ["a9", "z-last.jpg"])

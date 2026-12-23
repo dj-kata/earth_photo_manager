@@ -99,7 +99,7 @@ from src.photo_editorial_model import MIN_EDITORIAL_PHOTOS
 from src.photo_editorial_window import PhotoEditorialWindow
 from src.raw_development_window import RawDevelopmentWindow
 from src.mobile_dialog import MobileDialog
-from src.app_paths import data_dir, thumbnail_dir
+from src.app_paths import internal_directories, is_internal, thumbnail_dir
 from src.photo_order import PhotoOrder, creation_ns, ordered_paths
 from src.settings import (
     AppSettings,
@@ -3863,16 +3863,12 @@ class MainWindow(QMainWindow):
         self._clear_tree_item_children(item)
 
         try:
-            internal_dirs = {
-                data_dir().resolve(),
-                thumbnail_dir().resolve(),
-                self.thumbnail_cache.cache_dir.resolve(),
-            }
+            internal_dirs = internal_directories(self.thumbnail_cache.cache_dir)
             folders = sorted(
                 [
                     path
                     for path in folder.iterdir()
-                    if path.is_dir() and path.resolve() not in internal_dirs
+                    if path.is_dir() and not is_internal(path.resolve(), internal_dirs)
                 ],
                 key=lambda path: path.name.lower(),
             )
@@ -4831,7 +4827,11 @@ class MainWindow(QMainWindow):
 
         def transfer() -> int:
             # Use a worker-local QSettings instance, never a GUI-thread object.
-            wait(active)
+            pending = active
+            while pending:
+                if cancelled():
+                    raise CancelledError
+                _, pending = wait(pending, timeout=0.1)
             return relocate_thumbnail_cache(
                 source, destination, migrate=migrate,
                 save_location=AppSettings().set_thumbnail_cache_dir,
@@ -4840,6 +4840,7 @@ class MainWindow(QMainWindow):
             )
 
         self.mobile_dialog.stop()
+        active += self.mobile_dialog.pending_requests()
         self.thumbnail_cache_changing = True
         try:
             future = self.thumbnail_executor.submit(transfer)

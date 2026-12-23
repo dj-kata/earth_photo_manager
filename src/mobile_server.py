@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from bisect import bisect_right
 import hmac
 import json
 import os
@@ -15,7 +16,7 @@ from pathlib import Path
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QSize, Qt
 from PySide6.QtGui import QImageReader
 
-from src.app_paths import resource_path
+from src.app_paths import internal_directories, is_internal, resource_path
 from src.models import IMAGE_EXTENSIONS
 from src.settings import THUMBNAIL_SIZES
 from src.thumbnail_cache import mobile_thumbnail
@@ -46,6 +47,7 @@ class Gallery:
     def __init__(self, roots, cache, edge):
         self.roots = tuple(roots)
         self.cache = cache
+        self.internal = internal_directories(cache)
         self.edge = edge
         self.secret = secrets.token_bytes(32)
         self.last_directory = None
@@ -55,20 +57,23 @@ class Gallery:
         # Stateless IDs contain only the root index and relative components.
         # They remain usable after another client replaces last_directory.
         index = self.roots.index(root)
-        payload = json.dumps([index, *path.relative_to(root).parts],
+        payload = json.dumps([index, folder, *path.relative_to(root).parts],
                              ensure_ascii=False).encode("utf8", "surrogatepass")
         signature = hmac.digest(self.secret, payload, "sha256")
         key = base64.urlsafe_b64encode(signature + payload).decode("ascii")
         return dict(id=key, name=path.name or f"Root {index+1}", folder=folder)
 
-    def lookup(self, key):
+    def _decode(self, key):
         raw = base64.b64decode(key, altchars=b"-_", validate=True)
         signature, payload = raw[:32], raw[32:]
         if not secrets.compare_digest(signature, hmac.digest(self.secret, payload, "sha256")):
             raise ValueError
-        index, *parts = json.loads(payload)
+        index, folder, *parts = json.loads(payload)
         root = self.roots[index]
-        path = root.joinpath(*parts)
+        return root, root.joinpath(*parts), folder
+
+    def lookup(self, key):
+        root, path, _ = self._decode(key)
         # Only server-enumerated paths are accepted. Recheck after renames.
         current = root
         if _is_link(root.lstat()):
@@ -77,19 +82,42 @@ class Gallery:
             current /= part
             if _is_link(current.lstat()):
                 raise ValueError
-        if not path.resolve(strict=True).is_relative_to(root.resolve(strict=True)):
+        resolved = path.resolve(strict=True)
+        if is_internal(resolved, self.internal) or not resolved.is_relative_to(root.resolve(strict=True)):
             raise ValueError
         return root, path
 
-    def listing(self, key, offset):
+    def _visible(self, path):
+        try:
+            return not _is_link(path.lstat()) and not is_internal(
+                path.resolve(strict=True), self.internal
+            )
+        except (OSError, RuntimeError):
+            return False
+
+    @staticmethod
+    def _order(entry):
+        folder, path = entry
+        return not folder, path.name.casefold(), path.name
+
+    def listing(self, key, cursor):
         if key == "roots":
-            items = [self.item(p, p, True) for p in self.roots]
-            return dict(items=items, more=False)
+            if cursor not in (0, "0"):
+                raise ValueError
+            items = [self.item(p, p, True) for p in self.roots if self._visible(p)]
+            return dict(items=items, more=False, next=None)
 
         root, directory = self.lookup(key)
-        # Keep one sorted snapshot so paging a large NAS folder is inexpensive.
+        # A signed last item remains a valid boundary even if it was deleted.
+        after = None
+        if cursor not in (0, "0"):
+            owner, previous, folder = self._decode(cursor)
+            if owner != root or previous.parent != directory:
+                raise ValueError
+            after = self._order((folder, previous))
         snapshot = self.last_directory
-        if not offset or not snapshot or snapshot[0] != key:
+        stamp = directory.stat().st_mtime_ns
+        if not after or not snapshot or snapshot[:2] != (key, stamp):
             entries = []
             with os.scandir(directory) as children:
                 for entry in children:
@@ -108,12 +136,20 @@ class Gallery:
                         entries.append((folder, path))
                     except OSError:
                         continue
-            entries.sort(key=lambda pair: (not pair[0], pair[1].name.casefold()))
-            self.last_directory = (key, entries)
+            entries.sort(key=self._order)
+            self.last_directory = (key, stamp, entries)
         else:
-            entries = snapshot[1]
-        items = [self.item(root, p, d) for d, p in entries[offset:offset + PAGE]]
-        return dict(items=items, more=offset + PAGE < len(entries))
+            entries = snapshot[2]
+        position = bisect_right(entries, after, key=self._order) if after else 0
+        items = []
+        for i in range(position, len(entries)):
+            folder, path = entries[i]
+            if not self._visible(path):
+                continue
+            if len(items) == PAGE:
+                return dict(items=items, more=True, next=items[-1]["id"])
+            items.append(self.item(root, path, folder))
+        return dict(items=items, more=False, next=None)
 
     def image(self, key, thumb):
         _, path = self.lookup(key)
@@ -144,8 +180,8 @@ class Handler(BaseHTTPRequestHandler):
                 case [""]:
                     data = resource_path("mobile.html").read_bytes()
                     mime = "text/html; charset=utf-8"
-                case ["list", key, offset] if offset.isdecimal():
-                    data = json.dumps(gallery.listing(key, int(offset))).encode()
+                case ["list", key, cursor]:
+                    data = json.dumps(gallery.listing(key, cursor)).encode()
                     mime = "application/json"
                 case ["thumb" | "preview" as kind, key]:
                     data = gallery.image(key, kind == "thumb")
@@ -183,6 +219,7 @@ class MobileServer(HTTPServer):
         self.url = f"http://{interface.ip}:{self.server_port}/{self.token}/"
         self.pool = ThreadPoolExecutor(max_workers=6)
         self.slots = threading.BoundedSemaphore(12)
+        self.jobs = set()
         threading.Thread(target=self.serve_forever, args=(0.1,), daemon=True).start()
 
     def verify_request(self, request, client_address):
@@ -196,7 +233,8 @@ class MobileServer(HTTPServer):
             self.shutdown_request(request)
             return
         request.settimeout(10)
-        self.pool.submit(self._handle, request, client_address)
+        self.jobs = {job for job in self.jobs if not job.done()}
+        self.jobs.add(self.pool.submit(self._handle, request, client_address))
 
     def _handle(self, request, address):
         try:
@@ -211,3 +249,4 @@ class MobileServer(HTTPServer):
         self.shutdown()
         self.server_close()
         self.pool.shutdown(wait=False)
+        return tuple(self.jobs)

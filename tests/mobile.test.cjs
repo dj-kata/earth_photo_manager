@@ -24,8 +24,8 @@ async function setup(t, auto=false) {
   await page.route('http://gallery/**', route => {
     const path = new URL(route.request().url()).pathname
     if (path === '/') return route.fulfill({contentType:'text/html',body:html})
-    if (path === '/list/roots/0') return route.fulfill({json:{items:items.slice(0,60),more:true}})
-    if (path === '/list/roots/60') {
+    if (path === '/list/roots/0') return route.fulfill({json:{items:items.slice(0,60),more:true,next:"boundary-60"}})
+    if (path === '/list/roots/boundary-60') {
       requests++
       signal(route)
       return
@@ -96,4 +96,17 @@ test('overlapping requests advance once',async t=>{
   await reply()
   await check(61)
   assert.equal(requests(),1)
+})
+
+test('missing preview keeps its own caption and navigation', async t=>{
+  const {page, reply, check} = await setup(t,true)
+  await page.route('**/preview/61', route=>route.fulfill({status:404}))
+  await reply()
+  await check(60)
+  await page.tap('#next')
+  await check(61)
+  await page.waitForFunction(()=>document.querySelector('#photo').complete)
+  assert.equal(await page.locator('#photo').evaluate(img=>img.naturalWidth),0)
+  await page.tap('#next')
+  await check(62)
 })

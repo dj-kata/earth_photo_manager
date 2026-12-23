@@ -86,6 +86,17 @@ jobs:
         if: runner.os == 'Linux' || (runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.build_macos)
         run: tar -czf "${{ matrix.archive }}" earth_photo_manager
 
+      - name: Open and close a copy of the Windows build
+        if: runner.os == 'Windows'
+        shell: python
+        run: |
+          from pathlib import Path
+          import shutil, subprocess, tempfile
+          with tempfile.TemporaryDirectory() as temp:
+              app = Path(shutil.copytree("earth_photo_manager", Path(temp) / "app"))
+              subprocess.run([app / "earth_photo_manager.exe", "--smoke-test"],
+                             cwd=app, check=True, timeout=30)
+
       - name: Create the Windows distribution ZIP
         if: runner.os == 'Windows'
         shell: pwsh

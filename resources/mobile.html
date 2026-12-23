@@ -34,7 +34,7 @@ body:has(dialog[open]) {overflow:hidden}
 <button id="more" hidden>続きを表示</button>
 <dialog>
 <button id="close">閉じる</button>
-<img id="photo" alt="写真を表示できません">
+<img id="photo" alt="写真を表示できません。削除された可能性があります。">
 <div id="failure" role="alert" hidden>続きの読み込みに失敗しました。<button id="retry">再試行</button></div>
 <footer><button id="prev">前へ</button><span id="caption"></span><button id="next">次へ</button></footer>
 </dialog>
@@ -43,7 +43,7 @@ const $ = selector => document.querySelector(selector)
 const viewer = $('dialog'), photo = $('#photo'), more = $('#more')
 const message = $('[role=status]')
 let trail = [{id:'roots', name:'写真置き場'}], photos = [], index = 0
-let offset = 0, generation = 0, display = 0
+let cursor = 0, generation = 0, display = 0
 let pending = null, hasMore = true, failed = false, requested = null
 
 function button(parent, name, action) {
@@ -62,7 +62,7 @@ function openFolder(path) {
   failed = false
   trail = path
   photos = []
-  offset = 0
+  cursor = 0
   for (const selector of ['nav','#folders','#grid']) $(selector).replaceChildren()
   trail.forEach((item,i) => {
     if (i) $('nav').append('›')
@@ -76,7 +76,7 @@ function controls() {
   more.hidden = !hasMore || !!pending
   more.textContent = failed ? '再試行' : '続きを表示'
   message.textContent = failed ? '読み込めません。PCの共有状態を確認してください。'
-    : pending ? '読み込み中…' : offset ? '' : '表示できる項目がありません'
+    : pending ? '読み込み中…' : $('#grid').childElementCount || $('#folders').childElementCount ? '' : '表示できる項目がありません'
   $('#failure').hidden = !failed
   $('#prev').disabled = index === 0
   $('#next').disabled = index+1 >= photos.length && !hasMore
@@ -98,7 +98,7 @@ function load() {
 
 async function fetchPage(current) {
   try {
-    const response = await fetch('list/'+trail.at(-1).id+'/'+offset)
+    const response = await fetch('list/'+trail.at(-1).id+'/'+cursor)
     if (!response.ok) throw Error()
     const page = await response.json()
     if (current !== generation) return
@@ -115,7 +115,7 @@ async function fetchPage(current) {
         tile.prepend(img)
       }
     }
-    offset += page.items.length
+    cursor = page.next
     hasMore = page.more
     return true
   } catch {
@@ -139,6 +139,7 @@ async function show(i) {
   requested = null
   if (!photos[i]) return
   index = i
+  photo.removeAttribute('src')
   photo.src = 'preview/'+photos[i].id
   $('#caption').textContent = photos[i].name
   controls()

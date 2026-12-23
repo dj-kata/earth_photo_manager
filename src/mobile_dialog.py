@@ -38,6 +38,7 @@ class MobileDialog(QDialog):
     def __init__(self, parent):
         super().__init__(parent)
         self.server = None
+        self._draining = set()
         self.setWindowTitle("スマホで閲覧 / Mobile gallery")
         form = QFormLayout(self)
         form.addRow(QLabel("登録フォルダをすべて読み取り専用で共有します。\n"
@@ -104,9 +105,15 @@ class MobileDialog(QDialog):
             self.sharing_changed.emit()
         self.refresh()
 
+    def pending_requests(self):
+        # Keep unfinished work from earlier sessions through stop/restart.
+        self._draining = {job for job in self._draining if not job.done()}
+        return tuple(self._draining)
+
     def stop(self):
         if self.server:
-            self.server.stop()
+            self._draining.update(self.server.stop())
+            self.pending_requests()
             self.server = None
             self.sharing_changed.emit()
             self.qr.clear()

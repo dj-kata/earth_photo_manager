@@ -42,3 +42,11 @@ def tag_database_path() -> Path:
 
 def settings_path() -> Path:
     return data_dir() / SETTINGS_FILENAME
+
+
+def internal_directories(cache: Path) -> tuple[Path, ...]:
+    return data_dir().resolve(), thumbnail_dir().resolve(), cache.resolve()
+
+
+def is_internal(resolved: Path, directories: tuple[Path, ...]) -> bool:
+    return any(resolved.is_relative_to(base) for base in directories)

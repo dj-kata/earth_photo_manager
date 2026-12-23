@@ -2,14 +2,20 @@ import os
 import socket
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
+from threading import Event
+from urllib.error import HTTPError
+from urllib.request import ProxyHandler, build_opener
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QTimer
+from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
-from src import app_paths
+from src import app_paths, thumbnail_cache
+from src.mobile_server import Gallery
 from src.main_window import MainWindow
 
 
@@ -82,3 +88,68 @@ class MobileDialogTests(unittest.TestCase):
         self.window.close()
         self.assertIsNone(self.dialog.server)
         self.assertTrue(self.indicator.isHidden())
+
+    def test_cache_switch_drains_stopped_sessions(self):
+        album = self.root / "album"
+        album.mkdir()
+        self.window.roots = [album]
+        for migrate in (True, False):
+            with self.subTest(migrate=migrate), ThreadPoolExecutor(1) as client:
+                self.check_transfer(album, migrate, client)
+
+    def check_transfer(self, album, migrate, client):
+        opener = build_opener(ProxyHandler({}))
+        source = self.window.thumbnail_cache.cache_dir
+        destination = self.root / f"new-{migrate}"
+        photo = album / f"{migrate}.png"
+        img = QImage(400, 300, QImage.Format.Format_RGB32)
+        img.fill(0xff112233)
+        self.assertTrue(img.save(str(photo)))
+        started, release = Event(), Event()
+        save = thumbnail_cache._save_atomic
+
+        def blocked(*args):
+            started.set()
+            if not release.wait(10):
+                raise TimeoutError
+            return save(*args)
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.dialog.port.setValue(sock.getsockname()[1])
+        self.dialog.switch()
+        server = self.dialog.server
+        key = server.gallery.item(album, photo, False)["id"]
+        submitted = []
+        submit = server.pool.submit
+
+        def track(*args):
+            job = submit(*args)
+            submitted.append(job)
+            return job
+
+        def drain(jobs, *args, **kwargs):
+            if submitted and submitted[0] in jobs:
+                release.set()
+            return wait(jobs, *args, **kwargs)
+
+        with patch.object(thumbnail_cache, "_save_atomic", blocked), \
+                patch.object(server.pool, "submit", track), patch("src.main_window.wait", drain):
+            try:
+                future = client.submit(opener.open, server.url + "thumb/" + key, None, 12)
+                self.assertTrue(started.wait(5))
+                self.dialog.stop()
+                self.dialog.switch()
+                self.assertTrue(self.window._change_thumbnail_cache(destination, migrate))
+                before = set(source.rglob("*.jpg"))
+            finally:
+                release.set()
+            with self.assertRaises(HTTPError) as exc:
+                future.result(5)
+            self.assertEqual(exc.exception.code, 410)
+            self.assertEqual(set(source.rglob("*.jpg")), before)
+            if migrate:
+                self.assertFalse(before)
+                self.assertEqual(len(list(destination.rglob("*.jpg"))), 1)
+            gallery = Gallery([album], destination, 1280)
+            self.assertTrue(gallery.image(gallery.item(album, photo, False)["id"], True))
