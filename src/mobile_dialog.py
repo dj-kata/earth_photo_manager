@@ -5,7 +5,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtNetwork import QNetworkInterface
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QFormLayout, QLabel, QLineEdit,
+    QApplication, QCheckBox, QComboBox, QDialog, QFormLayout, QLabel, QLineEdit,
     QMessageBox, QPushButton, QSpinBox,
 )
 
@@ -55,6 +55,9 @@ class MobileDialog(QDialog):
         form.addRow("接続先", self.address)
         form.addRow("ポート", self.port)
         form.addRow("拡大時の長辺 (px)", self.edge)
+        self.tags = QCheckBox("写真のタグも表示")
+        form.addRow(self.tags)
+        form.addRow(QLabel("オンにすると、共有する写真に付けた人名などのタグ名と色も公開されます。"))
         self.toggle = QPushButton()
         self.toggle.clicked.connect(self.switch)
         form.addRow(self.toggle)
@@ -77,7 +80,7 @@ class MobileDialog(QDialog):
         if not active:
             self.address.clear()
             self.address.addItems([str(i) for i in interfaces()])
-        for widget in (self.address, self.port, self.edge):
+        for widget in (self.address, self.port, self.edge, self.tags):
             widget.setEnabled(not active)
         self.toggle.setText("共有を停止" if active else "共有を開始")
         self.toggle.setEnabled(active or self.address.count() > 0)
@@ -95,7 +98,9 @@ class MobileDialog(QDialog):
             parent = self.parent()
             port = self.port.value()
             edge = self.edge.currentText()
-            gallery = Gallery(parent.roots, parent.thumbnail_cache.cache_dir, int(edge))
+            database = parent.tag_store.database_path if self.tags.isChecked() else None
+            gallery = Gallery(parent.roots, parent.thumbnail_cache.cache_dir, int(edge),
+                              tag_database=database)
             try:
                 self.server = MobileServer(IPv4Interface(self.address.currentText()), port, gallery)
             except OSError as exc:
@@ -115,6 +120,7 @@ class MobileDialog(QDialog):
             self._draining.update(self.server.stop())
             self.pending_requests()
             self.server = None
+            self.tags.setChecked(False)
             self.sharing_changed.emit()
             self.qr.clear()
             self.url.clear()

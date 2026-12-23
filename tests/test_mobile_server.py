@@ -285,3 +285,123 @@ class MobileServerTests(unittest.TestCase):
         with patch("src.mobile_server.os.scandir", side_effect=AssertionError("rescanned")):
             rest = gallery.listing(key, first["next"])
         self.assertEqual([i["name"] for i in rest["items"]], ["a9", "z-last.jpg"])
+
+    def test_tag_opt_in_and_page_scope(self):
+        from src.tag_store import TagStore
+        db = self.root.parent / "labels.db"
+        store = TagStore(db)
+        self.addCleanup(store.close)
+        for i in range(PAGE+1):
+            (self.root / f"{i:03}.jpg").touch()
+        photo = self.root / "000.jpg"
+        a = store.create_tag("同名 <script>&", "#ffffff", None, {})
+        b = store.create_tag("同名" + "長い" * 20, "url(invalid)", None, {})
+        private = store.create_tag("別ページ", "#000000", None, {})
+        store.set_image_tag_ids(photo, [b.id, a.id])
+        store.set_image_tag_ids(self.root / f"{PAGE:03}.jpg", [private.id])
+        self.assertNotIn("tags", self.listing(self.key)["items"][0])
+        self.gallery.tag_database = db
+        import sqlite3
+        with patch("src.mobile_server.sqlite3.connect", wraps=sqlite3.connect) as connect:
+            page = self.listing(self.key)
+            self.assertEqual(connect.call_count, 1)
+            self.assertTrue(connect.call_args.args[0].endswith("?mode=ro"))
+        self.assertEqual(page["items"][0]["tags"], [
+            {"name": b.name, "color": "#3b82f6"}, {"name": a.name, "color": "#ffffff"}])
+        self.assertNotIn("tags", page["items"][1])
+        self.assertNotIn(private.name, str(page))
+        self.assertNotIn(str(self.root), str(page))
+        store.update_tag(a.id, "更新", "#abc012", None, {})
+        self.assertEqual(self.listing(self.key)["items"][0]["tags"][1]["name"], "更新")
+        store.set_image_tag_ids(photo, [])
+        self.assertNotIn("tags", self.listing(self.key)["items"][0])
+        self.gallery.tag_database = self.root / "missing.db"
+        self.assertEqual(len(self.listing(self.key)["items"]), PAGE)
+        self.assertFalse(self.gallery.tag_database.exists())
+
+    def test_preview_revalidation_and_eviction(self):
+        from urllib.request import Request
+        from src import mobile_server
+        path = self.root / "pic.jpg"
+        image = QImage(2000, 1000, QImage.Format.Format_RGB32)
+        image.fill(0xff223344)
+        self.assertTrue(image.save(str(path)))
+        key = self.listing(self.key)["items"][0]["id"]
+        url = self.server.url + "preview/" + key
+        with patch.object(mobile_server, "jpeg", wraps=mobile_server.jpeg) as render:
+            with self.client.open(Request(url, headers={"X-Prefetch":"1"})) as response:
+                etag = response.headers["ETag"]
+                data = response.read()
+            self.assertEqual(self.get("preview/" + key), data)
+            self.assertEqual(render.call_count, 1)
+            request = Request(url, headers={"If-None-Match":etag})
+            with self.assertRaises(HTTPError) as error:
+                self.client.open(request)
+            self.assertEqual(error.exception.code, 304)
+            self.gallery.edge = 1920
+            self.assertEqual(QImage.fromData(self.get("preview/" + key)).width(), 1920)
+            self.assertTrue(image.scaled(90, 80).save(str(path)))
+            with self.client.open(request) as response:
+                self.assertEqual(QImage.fromData(response.read()).width(), 90)
+            path.unlink()
+            with self.assertRaises(HTTPError):
+                self.client.open(request)
+        cache = mobile_server.PreviewCache(5)
+        for n in range(8):
+            cache.get(n, lambda: b"123")
+            self.assertLessEqual(cache.size, 5)
+        self.assertEqual(list(cache.entries), [7])
+        self.server.stop()
+        self.assertEqual(self.gallery.previews.size, 0)
+
+    def test_preview_does_not_queue_behind_thumbnails(self):
+        from threading import Event
+        from src import mobile_server
+        image = QImage(120, 80, QImage.Format.Format_RGB32)
+        image.fill(0xffaabbcc)
+        self.assertTrue(image.save(str(self.root / "photo.jpg")))
+        key = self.listing(self.key)["items"][0]["id"]
+        release, started = Event(), Event()
+
+        def delayed(*args):
+            started.set()
+            self.assertTrue(release.wait(8))
+            return b"thumb"
+
+        with patch.object(mobile_server, "mobile_thumbnail", delayed), ThreadPoolExecutor(8) as pool:
+            thumbs = [pool.submit(self.get, "thumb/" + key) for _ in range(6)]
+            try:
+                self.assertTrue(started.wait(4))
+                preview = pool.submit(self.get, "preview/" + key).result(4)
+                self.assertFalse(QImage.fromData(preview).isNull())
+            finally:
+                release.set()
+            for task in thumbs:
+                self.assertEqual(task.result(), b"thumb")
+
+    def test_duplicate_preview_joins_single_render(self):
+        from threading import Event
+        from src import mobile_server
+        photo = self.root / "shared.jpg"
+        photo.touch()
+        key = self.listing(self.key)["items"][0]["id"]
+        ready, joined = Event(), Event()
+        original = mobile_server.Future
+
+        class ObservedFuture(original):
+            def result(self, *args, **kwargs):
+                joined.set()
+                return super().result(*args, **kwargs)
+
+        def render(*args):
+            ready.set()
+            self.assertTrue(joined.wait(5))
+            return b"one render"
+
+        with patch.object(mobile_server, "Future", ObservedFuture), \
+                patch.object(mobile_server, "jpeg", side_effect=render) as generate, \
+                ThreadPoolExecutor(2) as pool:
+            low = pool.submit(self.gallery.image, key, False, prefetch=True)
+            self.assertTrue(ready.wait(5))
+            self.assertEqual(self.gallery.image(key, False), low.result(5))
+            generate.assert_called_once()

@@ -178,3 +178,17 @@ class MobileDialogTests(unittest.TestCase):
         finally:
             reopened.close()
             reopened.thumbnail_executor.shutdown(wait=True)
+
+    def test_tag_sharing_requires_opt_in_each_session(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.dialog.port.setValue(sock.getsockname()[1])
+        self.assertFalse(self.dialog.tags.isChecked())
+        self.dialog.tags.setChecked(True)
+        self.dialog.switch()
+        self.assertEqual(self.dialog.server.gallery.tag_database, self.window.tag_store.database_path)
+        self.assertFalse(self.dialog.tags.isEnabled())
+        self.dialog.switch()
+        self.assertFalse(self.dialog.tags.isChecked())
+        self.dialog.switch()
+        self.assertIsNone(self.dialog.server.gallery.tag_database)

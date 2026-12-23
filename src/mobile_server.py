@@ -6,19 +6,26 @@ from bisect import bisect_right
 import hmac
 import json
 import os
+import re
 import secrets
+import select
+import socket
+import sqlite3
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from ipaddress import IPv4Address, IPv4Interface, IPv4Network
 from pathlib import Path
+from time import monotonic
 
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QSize, Qt
 from PySide6.QtGui import QImageReader
 
 from src.app_paths import internal_directories, is_internal, resource_path
 from src.models import IMAGE_EXTENSIONS
-from src.settings import AppSettings, THUMBNAIL_SIZES
+from src.settings import AppSettings
 from src.thumbnail_cache import mobile_thumbnail
 from src.thumbnail_storage import _is_link
 
@@ -26,7 +33,16 @@ LAN = tuple(map(IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 PAGE = 60
 
 
+_request = threading.local()
+
+
+def elapsed(name, since):
+    if hasattr(_request, "timings"):
+        _request.timings[name] = (monotonic() - since) * 1000
+
+
 def jpeg(path: Path, bounds: QSize) -> bytes:
+    start = monotonic()
     reader = QImageReader(str(path))
     reader.setAutoTransform(True)
     size = reader.size()
@@ -35,20 +51,96 @@ def jpeg(path: Path, bounds: QSize) -> bytes:
     if size.width() > bounds.width() or size.height() > bounds.height():
         reader.setScaledSize(size.scaled(bounds, Qt.AspectRatioMode.KeepAspectRatio))
     image = reader.read()
+    elapsed("resize", start)
+    start = monotonic()
     data = QByteArray()
     output = QBuffer(data)
     output.open(QIODevice.OpenModeFlag.WriteOnly)
     if image.isNull() or not image.save(output, "JPEG", 85):
         raise ValueError
+    elapsed("encode", start)
     return bytes(data)
 
 
+class PreviewCache:
+    """One session, bounded JPEG bytes, one producer per source revision."""
+
+    def __init__(self, limit=32 * 1024 * 1024):
+        self.limit = limit
+        self.size = 0
+        self.entries = OrderedDict()
+        self.pending = {}
+        self.lock = threading.Lock()
+        self.closed = False
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            self.entries.clear()
+            self.size = 0
+
+    def get(self, key, render):
+        with self.lock:
+            if self.closed:
+                raise ValueError
+            if key in self.entries:
+                self.entries.move_to_end(key)
+                return self.entries[key]
+            future = self.pending.get(key)
+            producer = future is None
+            if producer:
+                future = self.pending[key] = Future()
+        if not producer:
+            return future.result()
+        try:
+            data = render()
+            with self.lock:
+                if not self.closed and len(data) <= self.limit:
+                    while self.size + len(data) > self.limit:
+                        self.size -= len(self.entries.popitem(last=False)[1])
+                    self.entries[key] = data
+                    self.size += len(data)
+            future.set_result(data)
+            return data
+        except Exception as exc:
+            future.set_exception(exc)
+            raise
+        finally:
+            with self.lock:
+                del self.pending[key]
+
+
+def add_tags(database, photos):
+    """Query only the visible page, on the requesting worker's connection."""
+    if not photos:
+        return
+    params = ",".join("?" for _ in photos)
+    try:
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.15)) as db:
+            rows = db.execute(f"""
+                SELECT i.path, t.name, t.color
+                FROM image_tags i JOIN tags t ON t.id = i.tag_id
+                WHERE i.path IN ({params}) ORDER BY i.path, i.position
+            """, tuple(photos)).fetchall()
+    except (sqlite3.Error, OSError, ValueError):
+        return
+    for path, name, color in rows:
+        if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+            color = "#3b82f6"
+        photos[path].setdefault("tags", []).append(dict(name=name, color=color))
+
+
 class Gallery:
-    def __init__(self, roots, cache, edge):
+    def __init__(self, roots, cache, edge, *, tag_database=None):
         self.roots = tuple(roots)
         self.cache = cache
         self.internal = internal_directories(cache, AppSettings().thumbnail_cache_history())
         self.edge = edge
+        self.tag_database = tag_database
+        self.previews = PreviewCache()
+        # Keep thumbnail workers independent. Prefetch can occupy only one preview slot.
+        self.preview_slots = threading.Semaphore(2)
+        self.prefetch_slot = threading.Semaphore(1)
         self.secret = secrets.token_bytes(32)
         self.last_directory = None
         self.decode = threading.Semaphore(2)
@@ -142,26 +234,58 @@ class Gallery:
             entries = snapshot[2]
         position = bisect_right(entries, after, key=self._order) if after else 0
         items = []
+        photos = {}
+        more = False
         for i in range(position, len(entries)):
             folder, path = entries[i]
             if not self._visible(path):
                 continue
             if len(items) == PAGE:
-                return dict(items=items, more=True, next=items[-1]["id"])
-            items.append(self.item(root, path, folder))
-        return dict(items=items, more=False, next=None)
+                more = True
+                break
+            item = self.item(root, path, folder)
+            items.append(item)
+            if not folder and self.tag_database is not None:
+                photos[str(path)] = item
+        if photos:
+            add_tags(self.tag_database, photos)
+        return dict(items=items, more=more, next=items[-1]["id"] if more else None)
 
-    def image(self, key, thumb):
+    def image(self, key, thumb, *, prefetch=False, headers=None, connection=None):
         _, path = self.lookup(key)
         if path.suffix.lower() not in IMAGE_EXTENSIONS or not path.is_file():
             raise ValueError
-        with self.decode:
-            if thumb:
+        start = monotonic()
+        if thumb:
+            with self.decode:
+                elapsed("slot", start)
                 cached = mobile_thumbnail(path, self.cache)
-                if cached is not None:
-                    return cached
-                return jpeg(path, QSize(320, 240))
-            return jpeg(path, QSize(self.edge, self.edge))
+                return cached or jpeg(path, QSize(320, 240))
+
+        edge = self.edge
+        info = path.stat()
+        revision = (path, edge, info.st_dev, info.st_ino, info.st_size,
+                    info.st_mtime_ns, info.st_ctime_ns)
+
+        if headers is not None:
+            digest = hmac.digest(self.secret, repr(revision).encode(), "sha256").hex()
+            _request.etag = f'"{digest}"'
+            if headers.get("If-None-Match") == _request.etag:
+                return None
+
+        def render():
+            with self.preview_slots:
+                elapsed("slot", start)
+                return jpeg(path, QSize(edge, edge))
+
+        # A queued request may have been aborted during a fast swipe.
+        if connection and select.select([connection], [], [], 0)[0]:
+            if not connection.recv(1, socket.MSG_PEEK):
+                raise ValueError
+        if prefetch:
+            with self.prefetch_slot:
+                return self.previews.get(revision, render)
+        return self.previews.get(revision, render)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -170,6 +294,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         server = self.server
+        elapsed("http", _request.accepted)
         parts = self.path.split("/")
         if len(parts) < 3 or not secrets.compare_digest(parts[1].encode(), server.token.encode()):
             self.send_error(404)
@@ -184,7 +309,10 @@ class Handler(BaseHTTPRequestHandler):
                     data = json.dumps(gallery.listing(key, cursor)).encode()
                     mime = "application/json"
                 case ["thumb" | "preview" as kind, key]:
-                    data = gallery.image(key, kind == "thumb")
+                    data = gallery.image(
+                        key, kind == "thumb", headers=self.headers, connection=self.connection,
+                        prefetch=self.headers.get("X-Prefetch") == "1",
+                    )
                     mime = "image/jpeg"
                 case _:
                     raise ValueError
@@ -194,10 +322,20 @@ class Handler(BaseHTTPRequestHandler):
         if gallery is not server.gallery or server.stopped:
             self.send_error(410)
             return
+        if data is None:
+            self.send_response(304)
+            self.send_header("ETag", _request.etag)
+            self.end_headers()
+            return
         self.send_response(200)
+        if parts[2] == "preview":
+            self.send_header("ETag", _request.etag)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "private, max-age=120" if mime == "image/jpeg" else "no-store")
+        self.send_header("Server-Timing", ", ".join(
+            f"{name};dur={ms:.2f}" for name, ms in _request.timings.items()
+        ))
+        self.send_header("Cache-Control", "private, max-age=120" if parts[2] == "thumb" else "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -217,7 +355,7 @@ class MobileServer(HTTPServer):
         self.stopped = False
         super().__init__((str(interface.ip), port), Handler)
         self.url = f"http://{interface.ip}:{self.server_port}/{self.token}/"
-        self.pool = ThreadPoolExecutor(max_workers=6)
+        self.pool = ThreadPoolExecutor(max_workers=12)
         self.slots = threading.BoundedSemaphore(12)
         self.jobs = set()
         threading.Thread(target=self.serve_forever, args=(0.1,), daemon=True).start()
@@ -234,9 +372,11 @@ class MobileServer(HTTPServer):
             return
         request.settimeout(10)
         self.jobs = {job for job in self.jobs if not job.done()}
-        self.jobs.add(self.pool.submit(self._handle, request, client_address))
+        self.jobs.add(self.pool.submit(self._handle, request, client_address, monotonic()))
 
-    def _handle(self, request, address):
+    def _handle(self, request, address, accepted):
+        _request.accepted = accepted
+        _request.timings = {}
         try:
             if not self.stopped:
                 self.finish_request(request, address)
@@ -246,6 +386,7 @@ class MobileServer(HTTPServer):
 
     def stop(self):
         self.stopped = True
+        self.gallery.previews.close()
         self.shutdown()
         self.server_close()
         self.pool.shutdown(wait=False)
