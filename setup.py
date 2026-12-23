@@ -62,6 +62,8 @@ build_exe_options = {
     "packages": [
         "PySide6.QtCore",
         "PySide6.QtGui",
+        "PySide6.QtNetwork",
+        "segno",
         "PySide6.QtWidgets",
         "numpy",
         "rawpy",

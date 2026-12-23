@@ -98,6 +98,7 @@ from src.preview_window import ImagePreviewLabel, PreviewWindow
 from src.photo_editorial_model import MIN_EDITORIAL_PHOTOS
 from src.photo_editorial_window import PhotoEditorialWindow
 from src.raw_development_window import RawDevelopmentWindow
+from src.mobile_dialog import MobileDialog
 from src.app_paths import data_dir, thumbnail_dir
 from src.photo_order import PhotoOrder, creation_ns, ordered_paths
 from src.settings import (
@@ -2827,6 +2828,9 @@ class MainWindow(QMainWindow):
         self.settings_action = QAction(self)
         self.settings_action.triggered.connect(self.open_settings)
         self.file_menu.addAction(self.settings_action)
+        self.mobile_dialog = MobileDialog(self)
+        self.mobile_action = self.file_menu.addAction("スマホで閲覧 / Mobile gallery")
+        self.mobile_action.triggered.connect(self.mobile_dialog.exec)
         self.file_menu.addSeparator()
         self.exit_action = QAction(self)
         self.exit_action.triggered.connect(self.close)
@@ -3087,6 +3091,7 @@ class MainWindow(QMainWindow):
         path = Path(folder).expanduser().resolve()
         if path not in self.roots:
             self.roots.append(path)
+            self.mobile_dialog.stop()
             self.settings.set_root_folders(self.roots)
             self._refresh_folder_tree(select_path=path)
 
@@ -3099,6 +3104,7 @@ class MainWindow(QMainWindow):
             return
         root = Path(root_value)
         self.roots = [registered for registered in self.roots if registered != root]
+        self.mobile_dialog.stop()
         self.settings.set_root_folders(self.roots)
         self._refresh_folder_tree()
 
@@ -6811,6 +6817,7 @@ class MainWindow(QMainWindow):
         if self.raw_scan_cancel is not None:
             self.raw_scan_cancel.set()
         self._stop_analysis()
+        self.mobile_dialog.stop()
         self.thumbnail_closing = True
         self.bulk_tag_executor.shutdown(wait=False, cancel_futures=True)
         self._save_window_layout()

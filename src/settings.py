@@ -181,6 +181,14 @@ class AppSettings:
             QSettings.Format.IniFormat,
         )
 
+    def mobile_options(self) -> tuple[int, str]:
+        return (self._settings.value("mobile/port", 8080, int),
+                self._settings.value("mobile/edge", "1920", str))
+
+    def set_mobile_options(self, port: int, edge: str) -> None:
+        self._settings.setValue("mobile/port", port)
+        self._settings.setValue("mobile/edge", edge)
+
     def root_folders(self) -> list[Path]:
         values = self._settings.value("root_folders", [], list)
         if isinstance(values, str):

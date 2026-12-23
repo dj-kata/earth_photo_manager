@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Earth Photo Manager</title>
+<style>
+* {box-sizing:border-box}
+body {margin:0 auto;max-width:1200px;padding:12px;background:#16191d;color:#f4f6fa;font:15px system-ui}
+header,footer,nav {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header {justify-content:space-between;margin:6px 0 14px}
+button,select {font:inherit;background:#292e35;border:0;border-radius:8px;color:inherit;min-height:44px;padding:8px;overflow-wrap:anywhere}
+button:active {background:#375670}
+button:disabled {opacity:.4}
+nav button {color:#9bd9ff;background:none}
+#folders {display:grid;gap:6px;margin:12px 0}
+#folders button {text-align:left}
+#grid {display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,var(--size,150px)),1fr));gap:8px}
+#grid button {padding:4px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px}
+#grid img {display:block;width:100%;aspect-ratio:4/3;object-fit:contain;background:#101215;margin-bottom:6px}
+#more {width:100%;margin-top:12px}
+dialog[open] {display:flex;flex-direction:column;width:100%;height:100dvh;max-width:none;max-height:none;background:#08090a;color:white;border:none;padding:12px}
+#photo {flex:1;min-height:0;width:100%;object-fit:contain;touch-action:pinch-zoom}
+#caption {flex:1;text-align:center;overflow-wrap:anywhere}
+body:has(dialog[open]) {overflow:hidden}
+</style>
+<header><strong>Earth Photo Manager</strong>
+<select id="size" aria-label="サムネイルサイズ">
+<option value="100px">小</option><option value="150px" selected>中</option><option value="240px">大</option>
+</select></header>
+<nav></nav>
+<div id="folders"></div>
+<main id="grid"></main>
+<p role="status"></p>
+<button id="more" hidden>続きを表示</button>
+<dialog>
+<button id="close">閉じる</button>
+<img id="photo" alt="写真を表示できません">
+<footer><button id="prev">前へ</button><span id="caption"></span><button id="next">次へ</button></footer>
+</dialog>
+<script>
+const $ = selector => document.querySelector(selector)
+const viewer = $('dialog'), photo = $('#photo'), more = $('#more')
+const message = $('[role=status]')
+let trail = [{id:'roots', name:'写真置き場'}], photos = [], index = 0
+let offset = 0, loading = false, generation = 0
+
+function button(parent, name, action) {
+  const node = document.createElement('button')
+  node.textContent = name
+  node.onclick = action
+  parent.append(node)
+  return node
+}
+
+function openFolder(path) {
+  generation++
+  loading = false
+  trail = path
+  photos = []
+  offset = 0
+  for (const selector of ['nav','#folders','#grid']) $(selector).replaceChildren()
+  trail.forEach((item,i) => {
+    if (i) $('nav').append('›')
+    button($('nav'), item.name, () => openFolder(trail.slice(0,i+1)))
+  })
+  window.scrollTo(0,0)
+  load()
+}
+
+async function load() {
+  if (loading) return
+  const current = generation
+  loading = true
+  more.hidden = true
+  message.textContent = '読み込み中…'
+  try {
+    const response = await fetch('list/'+trail.at(-1).id+'/'+offset)
+    if (!response.ok) throw Error()
+    const page = await response.json()
+    if (current !== generation) return
+    for (const item of page.items) {
+      if (item.folder) {
+        button($('#folders'), '📁  '+item.name, () => openFolder([...trail,item]))
+      } else {
+        const position = photos.push(item)-1
+        const tile = button($('#grid'), item.name, () => show(position))
+        const img = new Image()
+        img.loading = 'lazy'
+        img.alt = '読み込み失敗'
+        img.src = 'thumb/'+item.id
+        tile.prepend(img)
+      }
+    }
+    offset += page.items.length
+    message.textContent = offset ? '' : '表示できる項目がありません'
+    more.hidden = !page.more
+    more.textContent = '続きを表示'
+    if (viewer.open) $('#next').disabled = index+1 >= photos.length && more.hidden
+  } catch {
+    if (current !== generation) return
+    message.textContent = '読み込めません。PCの共有状態を確認してください。'
+    more.textContent = '再試行'
+    more.hidden = false
+  } finally {
+    if (current === generation) loading = false
+  }
+}
+
+async function show(i) {
+  if (i === photos.length && !more.hidden) {
+    await load()
+    if (!viewer.open) return
+  }
+  if (!photos[i]) return
+  index = i
+  photo.src = 'preview/'+photos[i].id
+  $('#caption').textContent = photos[i].name
+  $('#prev').disabled = !i
+  $('#next').disabled = i+1 >= photos.length && more.hidden
+  if (!viewer.open) viewer.showModal()
+}
+
+let start
+photo.ontouchstart = e => { start = e.touches.length === 1 ? e.touches[0] : null }
+photo.ontouchend = e => {
+  if (!start || window.visualViewport?.scale > 1) return
+  const dx = e.changedTouches[0].clientX-start.clientX
+  const dy = e.changedTouches[0].clientY-start.clientY
+  start = null
+  if (Math.abs(dx) > Math.max(48, Math.abs(dy))) show(index-Math.sign(dx))
+}
+$('#prev').onclick = () => show(index-1)
+$('#next').onclick = () => show(index+1)
+$('#close').onclick = () => viewer.close()
+viewer.onclose = () => photo.removeAttribute('src')
+$('#size').onchange = e => $('#grid').style.setProperty('--size',e.target.value)
+more.onclick = load
+new IntersectionObserver(entries => {
+  if (entries[0].isIntersecting && more.textContent !== '再試行') load()
+}, {rootMargin:'400px'}).observe(more)
+openFolder(trail)
+</script>
+</html>
