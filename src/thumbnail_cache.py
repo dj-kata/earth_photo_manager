@@ -17,6 +17,7 @@ from typing import BinaryIO
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QImage, QImageReader, QTransform
 
+from src.analysis_profile import read_original, timed
 from src.app_paths import THUMBNAIL_DIR_NAME, data_dir, thumbnail_dir
 from src.settings import THUMBNAIL_SIZES
 
@@ -121,11 +122,32 @@ class ThumbnailCache:
             self.thumbnail_size.height(),
         )
 
-    def cached_path_for(self, source_path: Path) -> Path | None:
-        cache_path = self.path_for(source_path)
-        if cache_path is not None and cache_path.exists():
-            return cache_path
+    def cached_path_for(
+        self, source_path: Path, info: stat_result | None = None,
+    ) -> Path | None:
+        cache_path = (self.path_for(source_path) if info is None
+                      else self.path_for_stat(source_path, info))
+        try:
+            if cache_path is not None and cache_path.is_file():
+                return cache_path
+        except OSError:
+            pass
         return None
+
+
+def legacy_thumbnail(
+    cache_dir: Path, source: Path, info: stat_result, width: int, height: int,
+) -> Path | None:
+    """Old entries are usable for display, but cannot prove source identity."""
+    path = make_thumbnail_path(cache_dir, source, info, width, height, legacy=True)
+    try:
+        # A more recent change/creation time is evidence against reuse.
+        # The converse is not proof (e.g. a moved or restored thumbnail).
+        if path.stat().st_mtime_ns >= info.st_ctime_ns:
+            return path
+    except OSError:
+        pass
+    return None
 
 
 def make_thumbnail_path(
@@ -134,12 +156,14 @@ def make_thumbnail_path(
     stat: stat_result,
     width: int,
     height: int,
+    *, legacy: bool = False,
 ) -> Path:
     digest, filename = make_thumbnail_digest_and_filename(
         source_path,
         stat,
         width,
         height,
+        legacy=legacy,
     )
     return cache_dir / digest[:2] / filename
 
@@ -149,6 +173,7 @@ def make_thumbnail_digest_and_filename(
     stat: stat_result,
     width: int,
     height: int,
+    *, legacy: bool = False,
 ) -> tuple[str, str]:
     try:
         normalized_path = str(source_path.resolve())
@@ -164,6 +189,10 @@ def make_thumbnail_digest_and_filename(
             str(height),
         ]
     )
+    if not legacy:
+        # Include the same identity fields as analysis_cache._signature. Keep
+        # the sharding and filename format understood by cache relocation.
+        key += f"|id:{stat.st_dev}:{stat.st_ino}:{stat.st_ctime_ns}"
     digest = hashlib.sha1(key.encode("utf-8")).hexdigest()
     safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", source_path.stem).strip("._")
     if not safe_stem:
@@ -177,6 +206,9 @@ def create_thumbnail_file_for_cache_dir(
     cache_dir_text: str,
     width: int,
     height: int,
+    *,
+    decoded: list[QImage] | None = None,
+    allow_legacy: bool = True,
 ) -> tuple[str, str | None]:
     profile_enabled = _thumbnail_profile_enabled()
     profile_start = time.perf_counter() if profile_enabled else 0.0
@@ -211,7 +243,12 @@ def create_thumbnail_file_for_cache_dir(
     )
     _add_thumbnail_profile_step(profile_steps, "make_cache_path", step_start)
     step_start = _thumbnail_profile_step_start(profile_steps)
-    if cache_path.exists():
+    hit = cache_path.is_file()
+    if not hit and allow_legacy:
+        old = legacy_thumbnail(cache_dir, source_path, stat, width, height)
+        if old is not None:
+            cache_path, hit = old, True
+    if hit:
         _add_thumbnail_profile_step(profile_steps, "cache_exists", step_start)
         _write_thumbnail_profile(
             source_path,
@@ -230,18 +267,21 @@ def create_thumbnail_file_for_cache_dir(
         str(cache_path),
         width,
         height,
+        decoded=decoded,
         profile_start=profile_start,
         profile_steps=profile_steps,
         profile_metrics=profile_metrics,
     )
 
 
+@timed("thumbnail_generation")
 def create_thumbnail_file(
     source_path_text: str,
     cache_path_text: str,
     width: int,
     height: int,
     *,
+    decoded: list[QImage] | None = None,
     profile_start: float | None = None,
     profile_steps: _ProfileSteps | None = None,
     profile_metrics: _ProfileMetrics | None = None,
@@ -346,7 +386,9 @@ def create_thumbnail_file(
     _add_thumbnail_profile_step(profile_steps, "qimage_setup", step_start)
 
     step_start = _thumbnail_profile_step_start(profile_steps)
-    image = reader.read()
+    image = read_original(reader)
+    if decoded is not None:
+        decoded.append(image)  # Reuse the read even if saving the JPEG fails.
     _add_thumbnail_profile_step(profile_steps, "qimage_read", step_start)
     if image.isNull():
         _write_thumbnail_profile(
@@ -953,20 +995,48 @@ else:
         return QImage()
 
 
+# Bounded locks shared by the display and analysis workers. A cache miss,
+# generation and recovery from an unreadable JPEG are one critical section.
+_thumbnail_locks = [threading.RLock() for _ in range(128)]
+
+
+def thumbnail_lock(path: Path):
+    return _thumbnail_locks[hash(path) % len(_thumbnail_locks)]
+
+
+@timed("thumbnail_read")
+def read_thumbnail(path: str) -> QImage:
+    return QImage(path)
+
+
 def load_thumbnail_for_display(
+    source_path: Path, cache_dir: Path, width: int, height: int, *, decode: bool,
+    decoded: list[QImage] | None = None,
+    allow_legacy: bool = True,
+) -> tuple[str | None, QImage | None]:
+    with thumbnail_lock(source_path):
+        return _load_thumbnail(
+            source_path, cache_dir, width, height, decode=decode,
+            decoded=decoded, allow_legacy=allow_legacy,
+        )
+
+
+def _load_thumbnail(
     source_path: Path,
     cache_dir: Path,
     width: int,
     height: int,
     *,
     decode: bool,
+    decoded: list[QImage] | None,
+    allow_legacy: bool,
 ) -> tuple[str | None, QImage | None]:
     """Look up/create the disk thumbnail and optionally decode it in a worker."""
     args = (str(source_path), str(cache_dir), width, height)
-    _source, cache_path = create_thumbnail_file_for_cache_dir(*args)
+    _source, cache_path = create_thumbnail_file_for_cache_dir(*args, decoded=decoded, allow_legacy=allow_legacy)
     if cache_path is None or not decode:
         return cache_path, None
-    image = QImage(cache_path)
+    image = read_thumbnail(cache_path)
     if not image.isNull():
         return cache_path, image
 
@@ -975,9 +1045,9 @@ def load_thumbnail_for_display(
         Path(cache_path).unlink(missing_ok=True)
     except OSError:
         return None, None
-    _source, cache_path = create_thumbnail_file_for_cache_dir(*args)
+    _source, cache_path = create_thumbnail_file_for_cache_dir(*args, decoded=decoded, allow_legacy=False)
     if cache_path is not None:
-        image = QImage(cache_path)
+        image = read_thumbnail(cache_path)
         if not image.isNull():
             return cache_path, image
     return None, None

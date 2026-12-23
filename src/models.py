@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from src.analysis_profile import timed
+
 
 IMAGE_EXTENSIONS = {
     ".bmp",
@@ -31,6 +33,7 @@ RAW_EXTENSIONS = {
 }
 
 
+@timed("raw_search")
 def find_raw_file_for_image(path: Path, root: Path | None = None) -> Path | None:
     stem = path.stem.casefold()
     search_root = path.parent
