@@ -75,6 +75,9 @@ SLIDESHOW_TRANSITION_MODES = {
 PHOTO_EDITORIAL_FONT_SIZE_MIN = 8
 PHOTO_EDITORIAL_FONT_SIZE_MAX = 24
 PHOTO_EDITORIAL_FONT_SIZE_DEFAULT = 9
+MOBILE_DEFAULT_PORT = 48327
+MOBILE_PORT_MIN = 1024
+MOBILE_PORT_MAX = 65535
 
 
 @dataclass
@@ -182,8 +185,18 @@ class AppSettings:
         )
 
     def mobile_options(self) -> tuple[int, str]:
-        return (self._settings.value("mobile/port", 8080, int),
-                self._settings.value("mobile/edge", "1920", str))
+        raw = self._settings.value("mobile/port", MOBILE_DEFAULT_PORT)
+        # QSettings may return either an int or its INI string representation.
+        # Do not let QSpinBox silently clamp invalid values.
+        port = MOBILE_DEFAULT_PORT
+        if type(raw) is int or isinstance(raw, str) and raw.isascii() and raw.isdecimal():
+            try:
+                parsed = int(raw)
+                if MOBILE_PORT_MIN <= parsed <= MOBILE_PORT_MAX:
+                    port = parsed
+            except ValueError:
+                pass
+        return port, self._settings.value("mobile/edge", "1920", str)
 
     def set_mobile_options(self, port: int, edge: str) -> None:
         self._settings.setValue("mobile/port", port)

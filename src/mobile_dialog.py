@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.mobile_server import Gallery, LAN, MobileServer
+from src.settings import MOBILE_PORT_MIN, MOBILE_PORT_MAX
 
 
 def interfaces():
@@ -46,7 +47,7 @@ class MobileDialog(QDialog):
                            "接続URLとQRコードは他の人に見せないでください。"))
         self.address = QComboBox()
         self.port = QSpinBox()
-        self.port.setRange(1024, 65535)
+        self.port.setRange(MOBILE_PORT_MIN, MOBILE_PORT_MAX)
         self.edge = QComboBox()
         self.edge.addItems(["1280", "1920", "3840"])
         port, edge = parent.settings.mobile_options()
