@@ -1,7 +1,9 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+from PySide6.QtCore import QSettings
 
 from src import app_paths
 from src.settings import AppSettings
@@ -53,3 +55,31 @@ class MobileSettingsTests(unittest.TestCase):
         self.settings._settings.setValue("mobile/ipv4", "192.168.1.3")
         self.settings._settings.sync()
         self.assertEqual(AppSettings().mobile_target(), ("", "192.168.1.3"))
+
+    def test_mobile_save_reports_nonzero_status_and_uses_fresh_writer(self):
+        original = self.settings.qsettings()
+        self.settings.set_language("ja")
+        self.settings.set_thumbnail_size("large")
+        errors = [QSettings.Status.AccessError, QSettings.Status.FormatError, QSettings.Status.NoError]
+        writers = []
+
+        def writer(*args):
+            settings = QSettings(*args)
+            settings.status = Mock(return_value=errors[len(writers)])
+            writers.append(settings)
+            return settings
+
+        # The original instance may also have recorded an unrelated earlier
+        # failure. It must neither be replaced nor poison the new save.
+        with patch.object(original, "status", return_value=QSettings.Status.AccessError), \
+                patch("src.settings.QSettings", side_effect=writer) as factory:
+            factory.Status = QSettings.Status
+            results = [self.settings.set_mobile_share_options(
+                48327, "3840", "nic", "192.168.1.4", False, False
+            ) for _ in errors]
+        self.assertEqual(results, [False, False, True])
+        self.assertEqual(len({id(w) for w in writers}), 3)
+        self.assertIs(self.settings.qsettings(), original)
+        self.assertEqual(self.settings.language(), "ja")
+        self.assertEqual(self.settings.thumbnail_size(), "large")
+        self.assertEqual(self.settings.mobile_permissions(), (False, False))

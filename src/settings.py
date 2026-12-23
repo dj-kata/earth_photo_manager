@@ -223,13 +223,20 @@ class AppSettings:
                 self._settings.value("mobile/ipv4", "", str))
 
     def set_mobile_share_options(self, port: int, edge: str, nic: str, ipv4: str,
-                                 tags: bool, statuses: bool) -> None:
-        self.set_mobile_options(port, edge)
-        self._settings.setValue("mobile/nic", nic)
-        self._settings.setValue("mobile/ipv4", ipv4)
-        self._settings.setValue("mobile/tags", tags)
-        self._settings.setValue("mobile/statuses", statuses)
-        self._settings.sync()
+                                 tags: bool, statuses: bool) -> bool:
+        # QSettings remembers the first error for the lifetime of an instance.
+        # Use a fresh writer for this operation (the same INI/cache), not a
+        # replacement for the application's settings object. Pending unrelated
+        # keys are retained by QSettings' normal atomic INI sync.
+        writer = QSettings(self._settings.fileName(), self._settings.format())
+        writer.setValue("mobile/port", port)
+        writer.setValue("mobile/edge", edge)
+        writer.setValue("mobile/nic", nic)
+        writer.setValue("mobile/ipv4", ipv4)
+        writer.setValue("mobile/tags", tags)
+        writer.setValue("mobile/statuses", statuses)
+        writer.sync()
+        return writer.status() == QSettings.Status.NoError
 
     def root_folders(self) -> list[Path]:
         values = self._settings.value("root_folders", [], list)

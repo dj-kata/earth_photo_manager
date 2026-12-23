@@ -1,5 +1,7 @@
 import os
 import json
+import subprocess
+import sys
 from ipaddress import IPv4Interface
 import socket
 import tempfile
@@ -12,7 +14,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QSettings, QTimer
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
@@ -49,12 +51,15 @@ class MobileDialogTests(unittest.TestCase):
         self.app.processEvents()
 
     def test_busy_port(self):
-        with socket.socket() as listener, patch("src.mobile_dialog.QMessageBox.warning") as warning:
+        with socket.socket() as listener, patch("src.mobile_dialog.QMessageBox.warning") as warning, \
+                patch.object(self.window.settings, "set_mobile_share_options") as save:
             listener.bind(("127.0.0.1", 0))
             listener.listen()
             self.dialog.port.setValue(listener.getsockname()[1])
             self.dialog.switch()
             warning.assert_called_once()
+            self.assertEqual(warning.call_args.args[1], "共有を開始できません")
+            save.assert_not_called()
             self.assertIsNone(self.dialog.server)
             self.assertTrue(self.indicator.isHidden())
             self.assertFalse(self.dialog.url.text())
@@ -436,3 +441,132 @@ class MobileDialogTests(unittest.TestCase):
             server.assert_not_called()
             warning.assert_called_once()
         self.assertFalse(self.dialog.toggle.isEnabled())
+
+    def disk_share_settings(self):
+        # An independent process avoids QSettings' process-wide INI cache.
+        code = """
+import json, sys
+from PySide6.QtCore import QSettings
+s = QSettings(sys.argv[1], QSettings.Format.IniFormat)
+keys = ("mobile/tags", "mobile/statuses", "mobile/nic", "mobile/ipv4",
+        "mobile/port", "mobile/edge", "language", "thumbnail_size")
+print(json.dumps({key: str(s.value(key)) for key in keys}))
+"""
+        path = self.window.settings.qsettings().fileName()
+        return json.loads(subprocess.check_output([sys.executable, "-c", code, path], text=True, timeout=20))
+
+    def start_saved_on(self):
+        self.window.settings.set_language("ja")
+        self.window.settings.set_thumbnail_size("large")
+        port = self.free_port()
+        self.dialog.port.setValue(port)
+        self.dialog.edge.setCurrentText("1280")
+        self.dialog.tags.setChecked(True)
+        self.dialog.statuses.setChecked(True)
+        with patch("src.mobile_dialog.QMessageBox.warning") as warning:
+            self.dialog.switch()
+            warning.assert_not_called()
+        self.assertIsNotNone(self.dialog.server)
+        self.assertEqual(self.disk_share_settings(), {
+            "mobile/tags": "true", "mobile/statuses": "true",
+            "mobile/nic": "nic-a", "mobile/ipv4": "127.0.0.1",
+            "mobile/port": str(port), "mobile/edge": "1280",
+            "language": "ja", "thumbnail_size": "large",
+        })
+        self.dialog.stop()
+        return port
+
+    def check_failed_share_active(self, port):
+        self.assertIsNotNone(self.dialog.server)
+        self.assertTrue(self.indicator.isVisible())
+        self.assertEqual(self.dialog.server.server_port, port)
+        self.assertEqual(self.dialog.port.value(), port)
+        self.assertEqual(self.dialog.edge.currentText(), "3840")
+        self.assertEqual(self.dialog.address.currentData(), candidate())
+        self.assertEqual(self.dialog.url.text(), self.dialog.server.url)
+        self.assertFalse(self.dialog.qr.pixmap().isNull())
+        self.assertFalse(self.dialog.tags.isChecked())
+        self.assertFalse(self.dialog.statuses.isChecked())
+        self.assertFalse(self.dialog.tags.isEnabled())
+        self.assertFalse(self.dialog.statuses.isEnabled())
+        self.check_permissions(self.dialog, False, False)
+
+    def check_failed_share_stopped(self):
+        self.dialog.toggle.click()
+        self.assertIsNone(self.dialog.server)
+        self.assertTrue(self.indicator.isHidden())
+        self.assertFalse(self.dialog.url.text())
+        self.assertTrue(self.dialog.qr.pixmap().isNull())
+        self.assertFalse(self.dialog.tags.isChecked())
+        self.assertFalse(self.dialog.statuses.isChecked())
+        self.dialog.show()
+        self.assertFalse(self.dialog.tags.isChecked())
+        self.assertFalse(self.dialog.statuses.isChecked())
+        self.dialog.close()
+
+    def test_save_access_error_warns_once_keeps_share_and_recovers(self):
+        port = self.start_saved_on()
+        self.dialog.tags.setChecked(False)
+        self.dialog.statuses.setChecked(False)
+        self.dialog.edge.setCurrentText("3840")
+
+        def verify_warning(*args):
+            # The warning must be issued AFTER the indicator, URL and QR are
+            # updated, not while the dialog still looks stopped.
+            self.assertEqual(args[1], "共有設定を保存できません")
+            self.assertIn("以前の設定", args[2])
+            self.check_failed_share_active(port)
+
+        # Cross-platform deterministic injection of QSettings' status.
+        # Actual read-only file failure is also tested on POSIX below.
+        with patch.object(QSettings, "status", return_value=QSettings.Status.AccessError), \
+                patch("src.mobile_dialog.QMessageBox.warning", side_effect=verify_warning) as warning:
+            self.dialog.switch()
+            warning.assert_called_once()
+            self.check_failed_share_stopped()
+            warning.assert_called_once()
+        with patch("src.mobile_dialog.QMessageBox.warning") as warning:
+            self.dialog.switch()
+            warning.assert_not_called()
+        self.check_failed_share_active(port)
+        saved = self.disk_share_settings()
+        self.assertEqual((saved["mobile/tags"], saved["mobile/statuses"]), ("false", "false"))
+        self.assertEqual(saved["mobile/edge"], "3840")
+        self.assertEqual((saved["language"], saved["thumbnail_size"]), ("ja", "large"))
+
+    @unittest.skipUnless(os.name == "posix" and getattr(os, "geteuid", lambda: 0)() != 0,
+                         "real chmod denial requires a non-root POSIX user; injected errors run on all OSes")
+    def test_real_readonly_ini_failure_and_retry_independent_process(self):
+        port = self.start_saved_on()
+        path = Path(self.window.settings.qsettings().fileName())
+        original_data = path.read_bytes()
+        before = self.disk_share_settings()
+        permissions = path.stat().st_mode & 0o777
+        directory_permissions = path.parent.stat().st_mode & 0o777
+        self.dialog.tags.setChecked(False)
+        self.dialog.statuses.setChecked(False)
+        self.dialog.edge.setCurrentText("3840")
+        path.chmod(0o444)
+        path.parent.chmod(0o555)
+        try:
+            with patch("src.mobile_dialog.QMessageBox.warning") as warning:
+                self.dialog.switch()
+                warning.assert_called_once()
+                self.assertEqual(warning.call_args.args[1], "共有設定を保存できません")
+                self.check_failed_share_active(port)
+                self.assertEqual(path.read_bytes(), original_data)
+                self.assertEqual(self.disk_share_settings(), before)
+                self.check_failed_share_stopped()
+                warning.assert_called_once()
+                self.assertEqual(self.disk_share_settings(), before)
+        finally:
+            path.parent.chmod(directory_permissions)
+            path.chmod(permissions)
+
+        with patch("src.mobile_dialog.QMessageBox.warning") as warning:
+            self.dialog.switch()
+            warning.assert_not_called()
+        self.check_failed_share_active(port)
+        after = self.disk_share_settings()
+        self.assertEqual(after, {**before, "mobile/tags": "false", "mobile/statuses": "false",
+                                 "mobile/edge": "3840"})

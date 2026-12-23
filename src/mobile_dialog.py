@@ -207,11 +207,18 @@ class MobileDialog(QDialog):
             gallery.search.close()
             QMessageBox.warning(self, "共有を開始できません", str(exc))
             return
-        parent.settings.set_mobile_share_options(
+        saved = parent.settings.set_mobile_share_options(
             port, edge, selected.nic, str(selected.interface.ip), tags, statuses,
         )
         self.sharing_changed.emit()
         self.refresh()
+        if not saved:
+            QMessageBox.warning(
+                self, "共有設定を保存できません",
+                "共有を開始しましたが、設定を保存できませんでした。\n"
+                "次回起動時には以前の設定が使用される場合があります。\n"
+                "共有開始前に接続先と公開設定を確認してください。",
+            )
 
     def pending_requests(self):
         # Keep unfinished work from earlier sessions through stop/restart.
