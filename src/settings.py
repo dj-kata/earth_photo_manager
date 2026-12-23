@@ -78,6 +78,8 @@ PHOTO_EDITORIAL_FONT_SIZE_DEFAULT = 9
 MOBILE_DEFAULT_PORT = 48327
 MOBILE_PORT_MIN = 1024
 MOBILE_PORT_MAX = 65535
+MOBILE_EDGES = ("1280", "1920", "3840")
+MOBILE_DEFAULT_EDGE = "1920"
 
 
 @dataclass
@@ -196,11 +198,38 @@ class AppSettings:
                     port = parsed
             except ValueError:
                 pass
-        return port, self._settings.value("mobile/edge", "1920", str)
+        edge = self._settings.value("mobile/edge", MOBILE_DEFAULT_EDGE, str)
+        return port, edge if edge in MOBILE_EDGES else MOBILE_DEFAULT_EDGE
 
     def set_mobile_options(self, port: int, edge: str) -> None:
         self._settings.setValue("mobile/port", port)
         self._settings.setValue("mobile/edge", edge)
+
+    def mobile_permissions(self) -> tuple[bool, bool]:
+        def enabled(key):
+            value = self._settings.value(key, False)
+            # Invalid values must never grant permission. INI stores booleans
+            # as strings across process restarts.
+            return value is True or type(value) is int and value == 1 or (
+                isinstance(value, str) and value.lower() in ("true", "1")
+            )
+        return enabled("mobile/tags"), enabled("mobile/statuses")
+
+    def mobile_target(self) -> tuple[str, str] | None:
+        if not (self._settings.contains("mobile/nic") or self._settings.contains("mobile/ipv4")):
+            return None
+        # Even malformed/partial saved history is not a first-time setup.
+        return (self._settings.value("mobile/nic", "", str),
+                self._settings.value("mobile/ipv4", "", str))
+
+    def set_mobile_share_options(self, port: int, edge: str, nic: str, ipv4: str,
+                                 tags: bool, statuses: bool) -> None:
+        self.set_mobile_options(port, edge)
+        self._settings.setValue("mobile/nic", nic)
+        self._settings.setValue("mobile/ipv4", ipv4)
+        self._settings.setValue("mobile/tags", tags)
+        self._settings.setValue("mobile/statuses", statuses)
+        self._settings.sync()
 
     def root_folders(self) -> list[Path]:
         values = self._settings.value("root_folders", [], list)

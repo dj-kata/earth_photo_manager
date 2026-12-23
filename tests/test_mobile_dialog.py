@@ -1,4 +1,6 @@
 import os
+import json
+from ipaddress import IPv4Interface
 import socket
 import tempfile
 import unittest
@@ -6,8 +8,8 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from threading import Event
 from urllib.error import HTTPError
-from urllib.request import ProxyHandler, build_opener
-from unittest.mock import patch
+from urllib.request import ProxyHandler, Request, build_opener
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QTimer
@@ -16,7 +18,13 @@ from PySide6.QtWidgets import QApplication
 
 from src import app_paths, thumbnail_cache
 from src.mobile_server import Gallery
+from src.mobile_dialog import LanCandidate, interfaces as enumerate_lan
+from src.settings import AppSettings
 from src.main_window import MainWindow
+
+
+def candidate(nic="nic-a", ip="127.0.0.1/32", name="Wi-Fi", index=1):
+    return LanCandidate(nic, name, IPv4Interface(ip), index)
 
 
 class MobileDialogTests(unittest.TestCase):
@@ -27,7 +35,7 @@ class MobileDialogTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(app_paths, "app_root", return_value=self.root))
-        self.enterContext(patch("src.mobile_dialog.interfaces", return_value=["127.0.0.1/32"]))
+        self.adapters = self.enterContext(patch("src.mobile_dialog.interfaces", return_value=[candidate()]))
         self.window = MainWindow()
         self.window.show()
         self.dialog = self.window.mobile_dialog
@@ -52,10 +60,10 @@ class MobileDialogTests(unittest.TestCase):
             self.assertFalse(self.dialog.url.text())
 
     def test_indicator_lifecycle(self):
+        self.dialog.show()
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             self.dialog.port.setValue(sock.getsockname()[1])
-        self.dialog.show()
         self.dialog.switch()
         self.dialog.close()
         self.window.status.setText("temporary")
@@ -76,14 +84,20 @@ class MobileDialogTests(unittest.TestCase):
         self.assertIsNone(self.dialog.server)
         album = self.root / "photos"
         album.mkdir()
+        self.dialog.tags.setChecked(True)
+        self.dialog.statuses.setChecked(True)
         self.dialog.switch()
         with patch("src.main_window.QFileDialog.getExistingDirectory", return_value=str(album)):
             self.window.add_root_folder()
         self.assertTrue(self.indicator.isHidden())
+        self.assertTrue(self.dialog.tags.isChecked())
+        self.assertTrue(self.dialog.statuses.isChecked())
         self.dialog.switch()
         self.window.folder_tree.setCurrentItem(self.window.folder_tree.topLevelItem(0))
         self.window.remove_selected_root()
         self.assertTrue(self.indicator.isHidden())
+        self.assertTrue(self.dialog.tags.isChecked())
+        self.assertTrue(self.dialog.statuses.isChecked())
         self.dialog.switch()
         self.window.close()
         self.assertIsNone(self.dialog.server)
@@ -117,6 +131,8 @@ class MobileDialogTests(unittest.TestCase):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             self.dialog.port.setValue(sock.getsockname()[1])
+        self.dialog.tags.setChecked(True)
+        self.dialog.statuses.setChecked(True)
         self.dialog.switch()
         server = self.dialog.server
         key = server.gallery.item(album, photo, False)["id"]
@@ -141,6 +157,9 @@ class MobileDialogTests(unittest.TestCase):
                 self.dialog.stop()
                 self.dialog.switch()
                 self.assertTrue(self.window._change_thumbnail_cache(destination, migrate))
+                self.assertTrue(self.dialog.tags.isChecked())
+                self.assertTrue(self.dialog.statuses.isChecked())
+                self.assertIsNone(self.dialog.server)
                 before = set(source.rglob("*.jpg"))
             finally:
                 release.set()
@@ -179,31 +198,241 @@ class MobileDialogTests(unittest.TestCase):
             reopened.close()
             reopened.thumbnail_executor.shutdown(wait=True)
 
-    def test_status_sharing_requires_separate_opt_in_and_resets(self):
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1",0))
-            self.dialog.port.setValue(sock.getsockname()[1])
-        self.assertFalse(self.dialog.statuses.isChecked())
-        self.dialog.statuses.setChecked(True)
-        self.dialog.switch()
-        self.assertEqual(self.dialog.server.gallery.status_database,self.window.tag_store.database_path)
-        self.assertIsNone(self.dialog.server.gallery.tag_database)
-        self.assertFalse(self.dialog.statuses.isEnabled())
-        self.dialog.switch()
-        self.assertFalse(self.dialog.statuses.isChecked())
-        self.dialog.switch()
-        self.assertIsNone(self.dialog.server.gallery.status_database)
-
-    def test_tag_sharing_requires_opt_in_each_session(self):
+    def free_port(self):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
-            self.dialog.port.setValue(sock.getsockname()[1])
+            return sock.getsockname()[1]
+
+    def request(self, url, path, body=None):
+        opener = build_opener(ProxyHandler({}))
+        request = Request(url + path, data=None if body is None else json.dumps(body).encode(),
+                          headers={"Content-Type": "application/json"})
+        with opener.open(request, timeout=5) as response:
+            return json.load(response)
+
+    def check_permissions(self, dialog, tags, statuses):
+        self.assertEqual(self.request(dialog.url.text(), "search/capabilities"),
+                         {"tags": tags, "statuses": statuses})
+        for key, allowed in [("untagged", tags), ("favorite", statuses)]:
+            body = {"scope": "all", "conditions": {key: True if key == "untagged" else "yes"}}
+            if allowed:
+                job = self.request(dialog.url.text(), "search/start", body)["job"]
+                self.assertTrue(job)
+            else:
+                with self.assertRaises(HTTPError) as err:
+                    self.request(dialog.url.text(), "search/start", body)
+                self.assertEqual(err.exception.code, 400)
+
+    def test_permission_combinations_persist_across_stop_reopen_restart(self):
         self.assertFalse(self.dialog.tags.isChecked())
+        self.assertFalse(self.dialog.statuses.isChecked())
+        port = self.free_port()
+        for tags, statuses in [(True, False), (False, True), (True, True), (False, False)]:
+            with self.subTest(tags=tags, statuses=statuses):
+                self.dialog.port.setValue(port)
+                self.dialog.edge.setCurrentText("3840")
+                self.dialog.tags.setChecked(tags)
+                self.dialog.statuses.setChecked(statuses)
+                self.dialog.switch()
+                self.assertIsNotNone(self.dialog.server)
+                self.assertEqual(self.dialog.server.server_port, port)
+                self.check_permissions(self.dialog, tags, statuses)
+                old_url = self.dialog.url.text()
+                self.assertEqual(old_url, self.dialog.server.url)
+                saved = AppSettings()._settings
+                self.assertEqual({key for key in saved.allKeys() if key.startswith("mobile/")},
+                                 {"mobile/port", "mobile/edge", "mobile/nic", "mobile/ipv4",
+                                  "mobile/tags", "mobile/statuses"})
+                self.assertNotIn(self.dialog.server.token, Path(saved.fileName()).read_text(encoding="utf-8"))
+                self.assertFalse(self.dialog.qr.pixmap().isNull())
+                for widget in (self.dialog.address, self.dialog.port, self.dialog.edge,
+                               self.dialog.tags, self.dialog.statuses):
+                    self.assertFalse(widget.isEnabled())
+                self.dialog.switch()
+                self.assertIsNone(self.dialog.server)
+                self.assertFalse(self.dialog.url.text())
+                self.assertTrue(self.dialog.qr.pixmap().isNull())
+                self.assertEqual((self.dialog.tags.isChecked(), self.dialog.statuses.isChecked()), (tags, statuses))
+                self.dialog.show()
+                self.assertEqual((self.dialog.tags.isChecked(), self.dialog.statuses.isChecked()), (tags, statuses))
+                self.dialog.close()
+                reopened = MainWindow()
+                try:
+                    d = reopened.mobile_dialog
+                    d.refresh()
+                    self.assertIsNone(d.server)
+                    self.assertFalse(d.url.text())
+                    self.assertEqual(d.port.value(), port)
+                    self.assertEqual(d.edge.currentText(), "3840")
+                    self.assertEqual((d.tags.isChecked(), d.statuses.isChecked()), (tags, statuses))
+                    d.switch()
+                    self.assertIsNotNone(d.server)
+                    self.assertNotEqual(d.url.text(), old_url)
+                    self.check_permissions(d, tags, statuses)
+                    with self.assertRaises(HTTPError) as err:
+                        self.request(old_url, "search/capabilities")
+                    self.assertEqual(err.exception.code, 404)
+                    from src.mobile_dialog import qr_pixmap
+                    self.assertEqual(d.qr.pixmap().toImage(), qr_pixmap(d.url.text()).toImage())
+                    from PySide6.QtWidgets import QPushButton
+                    next(b for b in d.findChildren(QPushButton) if b.text() == "URLをコピー").click()
+                    self.assertEqual(self.app.clipboard().text(), d.url.text())
+                finally:
+                    reopened.close()
+                    reopened.thumbnail_executor.shutdown(wait=True)
+
+    def test_nic_preference_reorder_and_same_name(self):
+        a = candidate("id-a", "192.168.1.3/24", "同じ名前", 1)
+        b = candidate("id-b", "192.168.1.4/24", "同じ名前", 2)
+        self.adapters.return_value = [b, a]
+        self.window.settings.set_mobile_share_options(8080, "1280", a.nic, str(a.interface.ip), True, False)
+        self.dialog.refresh()
+        self.assertEqual(self.dialog.address.currentData(), a)
+        self.assertIn("同じ名前", self.dialog.address.currentText())
+        self.assertIn("192.168.1.3/24", self.dialog.address.currentText())
+        self.adapters.return_value = [a, b]
+        self.dialog.refresh()
+        self.assertEqual(self.dialog.address.currentData(), a)
+        self.assertEqual(self.dialog.port.value(), 8080)
+        self.assertTrue(self.dialog.toggle.isEnabled())
+
+    def test_nic_dhcp_and_multiple_ipv4(self):
+        a = candidate("id-a", "192.168.1.5/25")
+        other = candidate("id-a", "192.168.1.6/24")
+        self.window.settings.set_mobile_share_options(8080, "1920", a.nic, "192.168.1.3", False, False)
+        self.adapters.return_value = [a]
+        self.dialog.refresh()
+        self.assertEqual(self.dialog.address.currentData(), a)
+        self.adapters.return_value = [other, a]
+        self.dialog.refresh()
+        self.assertEqual(self.dialog.address.currentIndex(), -1)
+        self.assertFalse(self.dialog.toggle.isEnabled())
+        self.dialog.address.setCurrentIndex(1)
+        self.assertTrue(self.dialog.toggle.isEnabled())
+        self.window.settings.set_mobile_share_options(8080, "1920", a.nic, str(a.interface.ip), False, False)
+        self.dialog.refresh()
+        self.assertEqual(self.dialog.address.currentData(), a)
+
+    def test_nic_disconnect_reconnect_and_same_ip_other_adapter(self):
+        a = candidate("id-a", "192.168.1.3/24")
+        b = candidate("id-b", "192.168.1.3/24", index=2)
+        self.window.settings.set_mobile_share_options(8080, "1920", a.nic, str(a.interface.ip), False, False)
+        self.adapters.return_value = [b]
+        self.dialog.refresh()
+        self.assertEqual(self.dialog.address.currentIndex(), -1)
+        self.assertFalse(self.dialog.toggle.isEnabled())
+        self.assertIn("再選択", self.dialog.address_notice.text())
+        self.adapters.return_value = []
+        self.dialog.refresh()
+        self.assertFalse(self.dialog.toggle.isEnabled())
+        self.adapters.return_value = [a]
+        self.dialog.show()
+        self.assertEqual(self.dialog.address.currentData(), a)
+        self.assertTrue(self.dialog.toggle.isEnabled())
+
+    def test_ambiguous_nic_identifier_not_restored(self):
+        a = candidate("duplicate", "192.168.1.3/24", index=1)
+        b = candidate("duplicate", "192.168.1.4/24", index=2)
+        self.adapters.return_value = [a, b]
+        self.window.settings.set_mobile_share_options(8080, "1920", a.nic, str(a.interface.ip), False, False)
+        self.dialog.refresh()
+        self.assertEqual(self.dialog.address.currentIndex(), -1)
+        self.assertFalse(self.dialog.toggle.isEnabled())
+        self.assertIn("曖昧", self.dialog.address_notice.text())
+
+    def test_first_use_no_candidates_then_available(self):
+        self.adapters.return_value = []
+        self.dialog.refresh()
+        self.assertFalse(self.dialog.toggle.isEnabled())
+        self.adapters.return_value = [candidate()]
+        self.dialog.refresh()
+        self.assertEqual(self.dialog.address.currentData(), candidate())
+        self.assertTrue(self.dialog.toggle.isEnabled())
+
+    def test_failure_and_close_without_start_preserve_successful_settings(self):
+        port = self.free_port()
+        self.dialog.port.setValue(port)
+        self.dialog.edge.setCurrentText("1280")
         self.dialog.tags.setChecked(True)
         self.dialog.switch()
-        self.assertEqual(self.dialog.server.gallery.tag_database, self.window.tag_store.database_path)
-        self.assertFalse(self.dialog.tags.isEnabled())
-        self.dialog.switch()
-        self.assertFalse(self.dialog.tags.isChecked())
-        self.dialog.switch()
-        self.assertIsNone(self.dialog.server.gallery.tag_database)
+        self.assertIsNotNone(self.dialog.server)
+        self.dialog.stop()
+        with socket.socket() as listener, patch("src.mobile_dialog.QMessageBox.warning") as warning:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            self.dialog.port.setValue(listener.getsockname()[1])
+            self.dialog.edge.setCurrentText("3840")
+            self.dialog.tags.setChecked(False)
+            self.dialog.statuses.setChecked(True)
+            self.dialog.switch()
+            warning.assert_called_once()
+            self.assertIsNone(self.dialog.server)
+            self.assertEqual(self.dialog.port.value(), listener.getsockname()[1])
+        self.dialog.close()
+        self.dialog.show()
+        self.assertEqual(self.dialog.port.value(), port)
+        self.assertEqual(self.dialog.edge.currentText(), "1280")
+        self.assertEqual((self.dialog.tags.isChecked(), self.dialog.statuses.isChecked()), (True, False))
+        self.dialog.port.setValue(self.free_port())
+        self.dialog.tags.setChecked(False)
+        self.dialog.close()
+        self.dialog.show()
+        self.assertEqual(self.dialog.port.value(), port)
+        self.assertTrue(self.dialog.tags.isChecked())
+        self.assertEqual(AppSettings().mobile_permissions(), (True, False))
+
+    def test_disconnection_just_before_start_no_other_nic_fallback(self):
+        self.window.settings.set_mobile_share_options(8080, "1920", "nic-a", "127.0.0.1", True, False)
+        self.dialog.refresh()
+        self.adapters.return_value = [candidate("nic-b", index=2)]
+        with patch("src.mobile_dialog.MobileServer") as server, patch("src.mobile_dialog.QMessageBox.warning") as warning:
+            self.dialog.switch()
+            server.assert_not_called()
+            warning.assert_called_once()
+        self.assertIsNone(self.dialog.server)
+        self.assertFalse(self.dialog.toggle.isEnabled())
+        self.assertEqual(AppSettings().mobile_target(), ("nic-a", "127.0.0.1"))
+        self.assertEqual(AppSettings().mobile_permissions(), (True, False))
+
+    def test_actual_enumeration_identity_and_lan_filter(self):
+        from PySide6.QtNetwork import QHostAddress, QNetworkAddressEntry, QNetworkInterface
+
+        def entry(address, prefix):
+            value = QNetworkAddressEntry()
+            value.setIp(QHostAddress(address))
+            value.setPrefixLength(prefix)
+            return value
+
+        def adapter(nic, up, index, entries):
+            obj = Mock()
+            obj.name.return_value = nic
+            obj.humanReadableName.return_value = "同じ名前"
+            obj.flags.return_value = QNetworkInterface.InterfaceFlag.IsUp if up else QNetworkInterface.InterfaceFlag(0)
+            obj.index.return_value = index
+            obj.addressEntries.return_value = entries
+            return obj
+
+        a = adapter("{GUID-A}", True, 7, [entry("192.168.0.2", 24), entry("8.8.8.8", 24),
+                                           entry("::1", 128), entry("10.1.1.1", 0)])
+        b = adapter("{GUID-B}", True, 8, [entry("10.0.0.2", 8)])
+        down = adapter("{GUID-C}", False, 9, [entry("172.16.0.1", 16)])
+        with patch.object(QNetworkInterface, "allInterfaces", return_value=[a, down, b]):
+            self.assertEqual(list(enumerate_lan()), [
+                candidate("{GUID-A}", "192.168.0.2/24", "同じ名前", 7),
+                candidate("{GUID-B}", "10.0.0.2/8", "同じ名前", 8),
+            ])
+
+    def test_duplicate_ipv4_ownership_requires_selection_and_no_bind(self):
+        a = candidate("id-a", "192.168.1.3/24")
+        b = candidate("id-b", "192.168.1.3/24", index=2)
+        self.window.settings.set_mobile_share_options(8080, "1920", a.nic, str(a.interface.ip), False, False)
+        self.adapters.return_value = [a, b]
+        self.dialog.refresh()
+        self.assertEqual(self.dialog.address.currentIndex(), -1)
+        self.assertFalse(self.dialog.toggle.isEnabled())
+        self.dialog.address.setCurrentIndex(0)
+        with patch("src.mobile_dialog.MobileServer") as server, patch("src.mobile_dialog.QMessageBox.warning") as warning:
+            self.dialog.switch()
+            server.assert_not_called()
+            warning.assert_called_once()
+        self.assertFalse(self.dialog.toggle.isEnabled())
