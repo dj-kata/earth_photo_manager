@@ -204,3 +204,107 @@ test('active viewing renews only its own generation at bounded intervals',async 
   await page.waitForFunction(()=>document.querySelector('#caption').textContent==='photo002.jpg')
   assert.equal(touched,1)
 })
+
+// R6: recovery can leave only the second page in memory. Hold the real
+// previous-page HTTP response while the user moves within that page.
+async function recoverWithPrevious(t) {
+  const {page,command,expire}=await setup(t)
+  await open60(page)
+  await command('add')
+  await command('rescan')
+  await expire()
+  await retryExpired(page)
+  await page.waitForFunction(()=>document.querySelector('#caption').textContent==='photo060.jpg')
+  for (const name of ['photo059.jpg','photo058.jpg']) {
+    await page.tap('#prev')
+    await page.waitForFunction(name=>document.querySelector('#caption').textContent===name,name)
+  }
+  assert.deepEqual(await page.evaluate(()=>({index,previous:!!level.previous,count:level.photos.length})),
+    {index:0,previous:true,count:7})
+  await page.waitForSelector('#photo[data-quality=high]')
+  return page
+}
+async function holdPrevious(page) {
+  let release, received, fail
+  const gate=new Promise(resolve=>{release=resolve})
+  const ready=new Promise((resolve,reject)=>{received=resolve;fail=reject})
+  const cursor=await page.evaluate(()=>level.previous)
+  const url=await page.evaluate(cursor=>new URL('search/'+level.job+'/page/'+cursor,location.href).href,cursor)
+  await page.route(url,async route=>{
+    try {
+      const response=await route.fetch()
+      assert.equal(response.status(),200)
+      received()
+      await gate
+      await route.fulfill({response})
+    } catch(error) {fail(error);throw error}
+  },{times:1})
+  await page.tap('#prev')
+  await ready
+  assert.equal(await page.evaluate(()=>!!level.pending),true)
+  return async()=>{
+    release()
+    await page.waitForFunction(()=>!level.pending && level.photos.length===67)
+  }
+}
+async function assertSelected(page,name,tags,expectedIndex) {
+  await page.waitForFunction(name=>document.querySelector('#photo[data-quality=high]')?.alt===name,name)
+  const state=await page.evaluate(()=>({
+    caption:document.querySelector('#caption').textContent,
+    photo:document.querySelector('#photo').alt,
+    stage:document.querySelector('#stage').dataset.item,
+    id:level.photos[index]?.id,
+    indexed:level.photos[index]?.name,
+    last:level.last,index,
+    tags:Array.from(document.querySelectorAll('#tags span'),e=>e.textContent).sort(),
+    indexedTags:(level.photos[index]?.tags||[]).map(t=>t.name).sort()
+  }))
+  assert.equal(state.caption,name)
+  assert.equal(state.photo,name)
+  assert.equal(state.indexed,name)
+  assert.equal(state.stage,state.id)
+  assert.equal(state.index,expectedIndex)
+  assert.equal(state.last,expectedIndex)
+  assert.deepEqual(state.tags,[...tags].sort())
+  assert.deepEqual(state.indexedTags,[...tags].sort())
+}
+
+test('R6 delayed previous page preserves latest photo, index and tags; next is not repeated',async t=>{
+  const page=await recoverWithPrevious(t)
+  const finish=await holdPrevious(page)
+  await page.tap('#next')
+  await assertSelected(page,'photo059.jpg',['旅行'],1)
+  await page.tap('#next')
+  await assertSelected(page,'photo060.jpg',['旅行','人物A'],2)
+  await finish()
+  await assertSelected(page,'photo060.jpg',['旅行','人物A'],62)
+  await page.tap('#next')
+  await assertSelected(page,'photo061.jpg',['旅行','人物A'],63)
+})
+
+test('R6 close during previous page request does not reopen viewer; forward restores same photo',async t=>{
+  const page=await recoverWithPrevious(t)
+  const finish=await holdPrevious(page)
+  await page.tap('#close')
+  await page.waitForSelector('dialog:first-of-type',{state:'hidden'})
+  await finish()
+  assert.equal(await page.isVisible('dialog:first-of-type'),false)
+  assert.equal(await page.locator('#stage img').count(),0)
+  assert.deepEqual(await page.evaluate(()=>({index,last:level.last,name:level.photos[index]?.name})),
+    {index:60,last:60,name:'photo058.jpg'})
+  await page.goForward()
+  await assertSelected(page,'photo058.jpg',['旅行'],60)
+})
+
+test('R6 reopen another photo during previous page request preserves the new selection',async t=>{
+  const page=await recoverWithPrevious(t)
+  const finish=await holdPrevious(page)
+  await page.tap('#close')
+  await page.waitForSelector('dialog:first-of-type',{state:'hidden'})
+  await page.tap('#grid button:nth-child(3)')
+  await assertSelected(page,'photo060.jpg',['旅行','人物A'],2)
+  await finish()
+  await assertSelected(page,'photo060.jpg',['旅行','人物A'],62)
+  await page.tap('#next')
+  await assertSelected(page,'photo061.jpg',['旅行','人物A'],63)
+})

@@ -308,13 +308,13 @@ async function earlier() {
   const current=level
   if (!current.previous || current.pending || current.recovery || current.expired) return false
   current.backAdvance=true
-  const selected=current.photos[index]?.id
   current.failed=false
   const controller=current.controller=new AbortController()
   current.pending=(async()=>{
     try {
       const page=await readPage('search/'+current.job+'/page/'+current.previous,controller.signal)
       if (current!==level || controller.signal.aborted) return false
+      const selected=current.photos[index]?.id
       current.items=[...page.items,...current.items]
       current.previous=page.previous || null
       current.lastTouch=performance.now()
