@@ -26,12 +26,19 @@ MAX_JOB_ENTRIES = 400_000
 MAX_TAG_ASSOCIATIONS = 2_000_000
 MAX_CATALOG = 10_000
 IDLE_SECONDS = 600
+MAX_EXPIRED_IDS = 256
 PAGE = 60
 BATCH = 500
+BROWSE_WORK_INTERVAL = .015
+BROWSE_PAUSE = .01
 
 
 class SearchCancelled(Exception):
     pass
+
+
+class SearchExpired(ValueError):
+    """A known result generation expired, not a bad token or stopped share."""
 
 
 @dataclass(frozen=True)
@@ -89,6 +96,8 @@ class Job:
     rescan: bool
     catalog_only: bool
     stop: threading.Event = field(default_factory=threading.Event)
+    permissions: tuple = ()
+    expired: bool = False
     status: str = "queued"
     stage: str = "scan"
     folders: int = 0
@@ -98,6 +107,7 @@ class Job:
     tags: tuple = ()
     touched: float = field(default_factory=monotonic)
     future: object = None
+    browse_yield_at: float = 0.0
 
 
 def color(value):
@@ -110,6 +120,7 @@ class SearchManager:
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gallery-search")
         self.lock = threading.RLock()
         self.jobs = {}
+        self.expired_ids = OrderedDict()
         self.snapshots = OrderedDict()
         self.closed = False
         # Counters for synthetic I/O benchmarks; never expose paths.
@@ -135,11 +146,12 @@ class SearchManager:
         if not isinstance(raw, dict) or set(raw) - {"scope", "folder", "conditions", "rescan", "catalog"}:
             raise ValueError
         scope = self._scope(raw.get("scope"), raw.get("folder"))
-        conditions = Conditions.parse(raw.get("conditions", {}), **self.capabilities())
+        capabilities = self.capabilities()
+        conditions = Conditions.parse(raw.get("conditions", {}), **capabilities)
         rescan, catalog = raw.get("rescan", False), raw.get("catalog", False)
         if type(rescan) is not bool or type(catalog) is not bool:
             raise ValueError
-        job = Job(scope, conditions, rescan, catalog)
+        job = Job(scope, conditions, rescan, catalog, permissions=tuple(capabilities.values()))
         with self.lock:
             if self.closed:
                 raise ValueError
@@ -160,16 +172,28 @@ class SearchManager:
         now = monotonic()
         for key, job in list(self.jobs.items()):
             if now - job.touched > IDLE_SECONDS:
+                if not job.stop.is_set():
+                    job.expired = True
+                    self.expired_ids[key] = job.permissions
+                    while len(self.expired_ids) > MAX_EXPIRED_IDS:
+                        self.expired_ids.popitem(last=False)
                 job.stop.set()
-                if job.future.done():
+                job.matches = job.tags = ()
+                if job.future.cancel() or job.future.done():
                     del self.jobs[key]
 
     def _get(self, key):
         with self.lock:
-            self._prune()
-            if self.closed or key not in self.jobs:
+            if self.closed:
                 raise ValueError
-            job = self.jobs[key]
+            self._prune()
+            permissions = tuple(self.capabilities().values())
+            job = self.jobs.get(key)
+            if (key in self.expired_ids and self.expired_ids[key] == permissions
+                    or job is not None and job.expired and job.permissions == permissions):
+                raise SearchExpired
+            if job is None or job.permissions != permissions:
+                raise ValueError
             job.touched = monotonic()
             return job
 
@@ -179,6 +203,13 @@ class SearchManager:
             return dict(status=job.status, stage=job.stage, folders=job.folders, photos=job.photos,
                         incomplete=job.incomplete, count=len(job.matches) if job.status == "complete" else None,
                         tags=list(job.tags) if job.status == "complete" else [])
+
+    def touch(self, key):
+        job = self._get(key)
+        with self.lock:
+            if job.status != "complete" or job.catalog_only or job.stop.is_set():
+                raise ValueError
+        return {"ok": True}
 
     def cancel(self, key):
         job = self._get(key)
@@ -197,6 +228,7 @@ class SearchManager:
             for job in jobs:
                 job.stop.set()
             self.jobs.clear()
+            self.expired_ids.clear()
             self.snapshots.clear()
         self.pool.shutdown(wait=False, cancel_futures=True)
         return tuple(job.future for job in jobs)
@@ -236,24 +268,66 @@ class SearchManager:
         if photos:
             from src.mobile_server import add_tags
             add_tags(self.gallery.tag_database, photos)
-        if job.stop.is_set() or self.closed:
+        if self.closed or job.permissions != tuple(self.capabilities().values()):
+            raise ValueError
+        if job.expired:
+            raise SearchExpired
+        if job.stop.is_set():
             raise ValueError
         end = offset + len(items)
+        previous = max(0, offset - PAGE)
         return dict(items=items, more=end < len(entries), next=f"{key}.{end}" if end < len(entries) else None,
+                    previous=("0" if previous == 0 else f"{key}.{previous}") if offset else None,
                     count=len(entries), incomplete=job.incomplete)
+
+    def locate(self, key, anchor):
+        """Find an exact photo ID in a fresh generation without reading images."""
+        job = self._get(key)
+        with self.lock:
+            if job.status != "complete" or job.catalog_only:
+                raise ValueError
+            entries = job.matches
+        root, path, folder = self.gallery._decode(anchor)
+        found = None
+        if not folder:
+            try:
+                position = entries.index((root, path))
+                self.gallery.lookup(anchor)
+                if path.is_file():
+                    found = position
+            except (OSError, ValueError, RuntimeError):
+                pass
+        if self.closed or job.stop.is_set() or job.permissions != tuple(self.capabilities().values()):
+            raise ValueError
+        if found is None:
+            return dict(found=False, cursor="0", index=0)
+        offset = found // PAGE * PAGE
+        return dict(found=True, cursor="0" if offset == 0 else f"{key}.{offset}", index=found-offset)
 
     def _check(self, job):
         if job.stop.is_set() or self.closed:
             raise SearchCancelled
 
     def _yield_to_browse(self, job):
-        # Prioritize ordinary listing/thumbnail/preview I/O without holding
-        # its request slots or starving a search under continuous browsing.
-        for _ in range(5):
-            if not self.gallery.browse_busy():
+        # Cancellation is independent of the fairness clock. One bounded
+        # pause window per interval of useful work leaves browsing priority without
+        # a fixed cost per directory/SQLite batch. Measure the next interval
+        # from *after* the pause so scheduler delays cannot induce more waits.
+        self._check(job)
+        if monotonic() < job.browse_yield_at:
+            return
+        # Let a waiting browser complete I/O, but cap each pause window
+        # at 50ms (one 10ms slice during the SQLite read transaction).
+        # Check the real deadline too: if the OS descheduled us for longer
+        # than planned, do not add another pause merely to reach the count.
+        slices = 1 if job.stage == "filter" else 5
+        deadline = monotonic() + slices * BROWSE_PAUSE
+        for _ in range(slices):
+            if not self.gallery.browse_busy() or monotonic() >= deadline:
                 break
-            if job.stop.wait(.01):
+            if job.stop.wait(BROWSE_PAUSE):
                 raise SearchCancelled
+        job.browse_yield_at = monotonic() + BROWSE_WORK_INTERVAL
         self._check(job)
 
     def _scan(self, job):
@@ -319,6 +393,16 @@ class SearchManager:
         entries.sort(key=lambda e: (order[e[0]], str(e[1].relative_to(e[0])).casefold(), str(e[1].relative_to(e[0]))))
         return Snapshot(tuple(entries), job.incomplete, job.folders)
 
+    @staticmethod
+    def _scopes_overlap(left, right):
+        """Compare represented file sets, independent of the signed root ID."""
+        if left[0] == "all" or right[0] == "all":
+            return True
+        a, b = left[2], right[2]
+        return (a == b
+                or left[0] == "descendants" and b.is_relative_to(a)
+                or right[0] == "descendants" and a.is_relative_to(b))
+
     def _snapshot(self, job):
         if job.scope[0] != "all":
             root, directory = job.scope[1:]
@@ -329,17 +413,25 @@ class SearchManager:
         with self.lock:
             snap = self.snapshots.get(job.scope)
             if snap is not None and not job.rescan:
-                self.snapshots.move_to_end(job.scope)
                 return snap
-        snap = self._scan(job)
-        self._check(job)
-        with self.lock:
-            self._check(job)
-            self.snapshots[job.scope] = snap
-            self.snapshots.move_to_end(job.scope)
-            while len(self.snapshots) > MAX_SNAPSHOTS or sum(len(s.entries) for s in self.snapshots.values()) > MAX_FILES:
-                self.snapshots.popitem(last=False)
-        return snap
+        # Do not publish here: a later metadata failure, cancellation or
+        # result limit must leave the prior healthy cache intact.
+        return self._scan(job)
+
+    def _publish_snapshot(self, job, snap):
+        """Called under self.lock only after a successful complete result."""
+        if snap.incomplete:
+            # The current result reports the incomplete scan, but it is not
+            # a replacement for a healthy snapshot on any overlapping scope.
+            return
+        if job.rescan:
+            for key in list(self.snapshots):
+                if self._scopes_overlap(job.scope, key):
+                    del self.snapshots[key]
+        self.snapshots[job.scope] = snap
+        self.snapshots.move_to_end(job.scope)
+        while len(self.snapshots) > MAX_SNAPSHOTS or sum(len(s.entries) for s in self.snapshots.values()) > MAX_FILES:
+            self.snapshots.popitem(last=False)
 
     def _metadata(self, job, entries):
         gallery = self.gallery
@@ -408,6 +500,7 @@ class SearchManager:
                 job.matches = tuple(matched)
                 job.tags = tuple(sorted(catalog.values(),key=lambda t: ((t["category_name"] or "").casefold(),
                     t["category"] or "", t["name"].casefold(),t["id"])))
+                self._publish_snapshot(job, snap)
                 job.status = "complete"
         except SearchCancelled:
             job.status = "cancelled"

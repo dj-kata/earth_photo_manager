@@ -25,7 +25,7 @@ from PySide6.QtGui import QImageReader
 
 from src.app_paths import internal_directories, is_internal, resource_path
 from src.models import IMAGE_EXTENSIONS
-from src.mobile_search import SearchManager
+from src.mobile_search import SearchExpired, SearchManager
 from src.settings import AppSettings
 from src.thumbnail_cache import mobile_thumbnail
 from src.thumbnail_storage import _is_link
@@ -374,8 +374,14 @@ class Handler(BaseHTTPRequestHandler):
                 case ["search", key, "status"]:
                     data = json.dumps(gallery.search.poll(key)).encode()
                     mime = "application/json"
+                case ["search", key, "touch"]:
+                    data = json.dumps(gallery.search.touch(key)).encode()
+                    mime = "application/json"
                 case ["search", key, "page", cursor]:
                     data = json.dumps(gallery.search.page(key, cursor)).encode()
+                    mime = "application/json"
+                case ["search", key, "locate", anchor]:
+                    data = json.dumps(gallery.search.locate(key, anchor)).encode()
                     mime = "application/json"
                 case ["thumb" | "preview" as kind, key]:
                     with gallery.browsing():
@@ -386,6 +392,23 @@ class Handler(BaseHTTPRequestHandler):
                     mime = "image/jpeg"
                 case _:
                     raise ValueError
+        except SearchExpired:
+            # The ordinary stopped-share 410 and wrong-token 404 must not
+            # be interpreted as an instruction to restart a search.
+            if server.stopped:
+                self.send_error(410)
+                return
+            payload = b'{"error":"search_expired"}'
+            self.send_response(410)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         except (OSError, KeyError, ValueError, RuntimeError):
             self.send_error(404)
             return
