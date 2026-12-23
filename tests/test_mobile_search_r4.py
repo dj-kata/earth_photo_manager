@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from src.mobile_search import Conditions, Job, SearchCancelled, SearchManager
+from src.mobile_search import BROWSE_WORK_INTERVAL, Conditions, Job, SearchCancelled, SearchManager
 from src.mobile_server import Gallery
 
 
@@ -61,8 +61,12 @@ class SearchFairnessTests(TestCase):
                 for _ in range(30):
                     manager._yield_to_browse(job)
                 self.assertEqual(clock.waits,[.01])
-                # 15ms useful work (not including the actual wait)
-                clock.work(.016)
+                # Useful work, not including the actual wait. The
+                # configured interval must elapse before another pause.
+                clock.work(BROWSE_WORK_INTERVAL-.001)
+                manager._yield_to_browse(job)
+                self.assertEqual(clock.waits,[.01])
+                clock.work(.002)
                 manager._yield_to_browse(job)
                 self.assertEqual(clock.waits,[.01,.01])
                 job.stop.set()
