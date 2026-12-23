@@ -18,7 +18,7 @@ from PySide6.QtGui import QImageReader
 
 from src.app_paths import internal_directories, is_internal, resource_path
 from src.models import IMAGE_EXTENSIONS
-from src.settings import THUMBNAIL_SIZES
+from src.settings import AppSettings, THUMBNAIL_SIZES
 from src.thumbnail_cache import mobile_thumbnail
 from src.thumbnail_storage import _is_link
 
@@ -47,7 +47,7 @@ class Gallery:
     def __init__(self, roots, cache, edge):
         self.roots = tuple(roots)
         self.cache = cache
-        self.internal = internal_directories(cache)
+        self.internal = internal_directories(cache, AppSettings().thumbnail_cache_history())
         self.edge = edge
         self.secret = secrets.token_bytes(32)
         self.last_directory = None

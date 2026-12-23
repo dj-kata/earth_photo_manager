@@ -153,3 +153,28 @@ class MobileDialogTests(unittest.TestCase):
                 self.assertEqual(len(list(destination.rglob("*.jpg"))), 1)
             gallery = Gallery([album], destination, 1280)
             self.assertTrue(gallery.image(gallery.item(album, photo, False)["id"], True))
+
+    def test_tree_excludes_previous_cache_and_nested_roots(self):
+        from src.thumbnail_storage import CUSTOM_CACHE_FOLDER
+
+        album = self.root.resolve() / "photos"
+        ordinary = album / "ordinary" / CUSTOM_CACHE_FOLDER
+        ordinary.mkdir(parents=True)
+        old = album / CUSTOM_CACHE_FOLDER
+        nested = old / "nested"
+        nested.mkdir(parents=True)
+        view = self.window
+        view.roots = [old, nested, album]
+        view.settings.set_root_folders(view.roots)
+        view._refresh_folder_tree(select_path=album)
+        self.assertTrue(view._change_thumbnail_cache(old, False))
+        self.assertEqual(view.folder_tree.topLevelItemCount(), 1)
+        self.assertTrue(view._change_thumbnail_cache(app_paths.thumbnail_dir(), False))
+        reopened = MainWindow()
+        try:
+            self.assertEqual(reopened.folder_tree.topLevelItemCount(), 1)
+            self.assertIsNone(reopened._select_folder_path(nested))
+            self.assertIsNotNone(reopened._select_folder_path(ordinary))
+        finally:
+            reopened.close()
+            reopened.thumbnail_executor.shutdown(wait=True)

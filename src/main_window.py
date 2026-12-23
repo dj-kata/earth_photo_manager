@@ -2401,6 +2401,9 @@ class MainWindow(QMainWindow):
             QSize(*THUMBNAIL_SIZES[self.thumbnail_size]),
             self.settings.thumbnail_cache_dir(),
         )
+        self.internal_dirs = internal_directories(
+            self.thumbnail_cache.cache_dir, self.settings.thumbnail_cache_history()
+        )
         self.thumbnail_cache_changing = False
         # The background queue is FIFO; viewport priority is replaced on scroll.
         self.thumbnail_queue: OrderedDict[Path, None] = OrderedDict()
@@ -3815,7 +3818,8 @@ class MainWindow(QMainWindow):
 
     def _refresh_folder_tree(self, select_path: Path | None = None) -> None:
         self.folder_tree.clear()
-        for root in self.roots:
+        visible = [root for root in self.roots if not is_internal(root.resolve(), self.internal_dirs)]
+        for root in visible:
             item = self._make_folder_item(root, root)
             self.folder_tree.addTopLevelItem(item)
             self._refresh_folder_tag_widget(item)
@@ -3825,7 +3829,7 @@ class MainWindow(QMainWindow):
         if target is None and self.restore_selected_image_path is not None:
             target = self.restore_selected_image_path.parent
         if target is None:
-            target = self.roots[0] if self.roots else None
+            target = visible[0] if visible else None
         if target is None:
             self.load_folder_images(None)
             return
@@ -3834,7 +3838,7 @@ class MainWindow(QMainWindow):
         if found is not None:
             self.folder_tree.setCurrentItem(found)
         else:
-            fallback = self.roots[0] if self.roots else None
+            fallback = visible[0] if visible else None
             self.load_folder_images(fallback)
 
     def _make_folder_item(self, folder: Path, root: Path) -> QTreeWidgetItem:
@@ -3863,12 +3867,11 @@ class MainWindow(QMainWindow):
         self._clear_tree_item_children(item)
 
         try:
-            internal_dirs = internal_directories(self.thumbnail_cache.cache_dir)
             folders = sorted(
                 [
                     path
                     for path in folder.iterdir()
-                    if path.is_dir() and not is_internal(path.resolve(), internal_dirs)
+                    if path.is_dir() and not is_internal(path.resolve(), self.internal_dirs)
                 ],
                 key=lambda path: path.name.lower(),
             )
@@ -4867,6 +4870,12 @@ class MainWindow(QMainWindow):
                 QTimer.singleShot(0, self._start_analysis)
 
         self.thumbnail_cache.cache_dir = destination
+        self.internal_dirs = internal_directories(
+            destination, self.settings.thumbnail_cache_history()
+        )
+        if any(destination.is_relative_to(root) or root.is_relative_to(destination)
+               for root in self.roots):
+            self._refresh_folder_tree(select_path=self.current_folder)
         if remaining:
             QMessageBox.warning(
                 self, self._tr("thumbnail_cache_dir"),
