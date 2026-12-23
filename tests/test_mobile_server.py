@@ -307,7 +307,7 @@ class MobileServerTests(unittest.TestCase):
             self.assertEqual(connect.call_count, 1)
             self.assertTrue(connect.call_args.args[0].endswith("?mode=ro"))
         self.assertEqual(page["items"][0]["tags"], [
-            {"name": b.name, "color": "#3b82f6"}, {"name": a.name, "color": "#ffffff"}])
+            {"name": b.name, "color": "#3b82f6", "id": b.id, "disabled": False, "category": None, "category_name": None}, {"name": a.name, "color": "#ffffff", "id": a.id, "disabled": False, "category": None, "category_name": None}])
         self.assertNotIn("tags", page["items"][1])
         self.assertNotIn(private.name, str(page))
         self.assertNotIn(str(self.root), str(page))

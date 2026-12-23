@@ -14,7 +14,7 @@ import sqlite3
 import threading
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from ipaddress import IPv4Address, IPv4Interface, IPv4Network
 from pathlib import Path
@@ -25,6 +25,7 @@ from PySide6.QtGui import QImageReader
 
 from src.app_paths import internal_directories, is_internal, resource_path
 from src.models import IMAGE_EXTENSIONS
+from src.mobile_search import SearchManager
 from src.settings import AppSettings
 from src.thumbnail_cache import mobile_thumbnail
 from src.thumbnail_storage import _is_link
@@ -118,25 +119,29 @@ def add_tags(database, photos):
     try:
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.15)) as db:
             rows = db.execute(f"""
-                SELECT i.path, t.name, t.color
+                SELECT i.path, t.name, t.color, t.id, t.disabled, c.id, c.name
                 FROM image_tags i JOIN tags t ON t.id = i.tag_id
+                LEFT JOIN categories c ON c.id=t.category_id
                 WHERE i.path IN ({params}) ORDER BY i.path, i.position
             """, tuple(photos)).fetchall()
     except (sqlite3.Error, OSError, ValueError):
         return
-    for path, name, color in rows:
+    for path, name, color, tag_id, disabled, category, category_name in rows:
         if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
             color = "#3b82f6"
-        photos[path].setdefault("tags", []).append(dict(name=name, color=color))
+        photos[path].setdefault("tags", []).append(dict(name=name, color=color, id=tag_id, disabled=bool(disabled),
+                                                      category=category, category_name=category_name))
 
 
 class Gallery:
-    def __init__(self, roots, cache, edge, *, tag_database=None):
+    def __init__(self, roots, cache, edge, *, tag_database=None, status_database=None):
         self.roots = tuple(roots)
         self.cache = cache
         self.internal = internal_directories(cache, AppSettings().thumbnail_cache_history())
         self.edge = edge
         self.tag_database = tag_database
+        self.status_database = status_database
+        self.search = SearchManager(self)
         self.previews = PreviewCache()
         # Keep thumbnail workers independent. Prefetch can occupy only one preview slot.
         self.preview_slots = threading.Semaphore(2)
@@ -144,6 +149,22 @@ class Gallery:
         self.secret = secrets.token_bytes(32)
         self.last_directory = None
         self.decode = threading.Semaphore(2)
+        self._browse_lock = threading.Lock()
+        self._browsers = 0
+
+    @contextmanager
+    def browsing(self):
+        with self._browse_lock:
+            self._browsers += 1
+        try:
+            yield
+        finally:
+            with self._browse_lock:
+                self._browsers -= 1
+
+    def browse_busy(self):
+        with self._browse_lock:
+            return self._browsers > 0
 
     def item(self, root, path, folder):
         # Stateless IDs contain only the root index and relative components.
@@ -292,6 +313,44 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # Never log the session URL.
 
+    def do_POST(self):
+        server = self.server
+        parts = self.path.split("/")
+        if len(parts) < 3 or not secrets.compare_digest(parts[1].encode(), server.token.encode()):
+            self.send_error(404)
+            return
+        gallery = server.gallery
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 <= size <= 16384:
+                raise ValueError
+            match parts[2:]:
+                case ["search", "start"]:
+                    if self.headers.get_content_type() != "application/json":
+                        raise ValueError
+                    data = gallery.search.start(json.loads(self.rfile.read(size)))
+                case ["search", key, "cancel"]:
+                    if size:
+                        raise ValueError
+                    data = gallery.search.cancel(key)
+                case _:
+                    raise ValueError
+        except (OSError, KeyError, ValueError, RuntimeError, TypeError):
+            self.send_error(400)
+            return
+        if server.stopped:
+            self.send_error(410)
+            return
+        payload = json.dumps(data).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(payload)
+
     def do_GET(self):
         server = self.server
         elapsed("http", _request.accepted)
@@ -306,13 +365,24 @@ class Handler(BaseHTTPRequestHandler):
                     data = resource_path("mobile.html").read_bytes()
                     mime = "text/html; charset=utf-8"
                 case ["list", key, cursor]:
-                    data = json.dumps(gallery.listing(key, cursor)).encode()
+                    with gallery.browsing():
+                        data = json.dumps(gallery.listing(key, cursor)).encode()
+                    mime = "application/json"
+                case ["search", "capabilities"]:
+                    data = json.dumps(gallery.search.capabilities()).encode()
+                    mime = "application/json"
+                case ["search", key, "status"]:
+                    data = json.dumps(gallery.search.poll(key)).encode()
+                    mime = "application/json"
+                case ["search", key, "page", cursor]:
+                    data = json.dumps(gallery.search.page(key, cursor)).encode()
                     mime = "application/json"
                 case ["thumb" | "preview" as kind, key]:
-                    data = gallery.image(
-                        key, kind == "thumb", headers=self.headers, connection=self.connection,
-                        prefetch=self.headers.get("X-Prefetch") == "1",
-                    )
+                    with gallery.browsing():
+                        data = gallery.image(
+                            key, kind == "thumb", headers=self.headers, connection=self.connection,
+                            prefetch=self.headers.get("X-Prefetch") == "1",
+                        )
                     mime = "image/jpeg"
                 case _:
                     raise ValueError
@@ -387,7 +457,8 @@ class MobileServer(HTTPServer):
     def stop(self):
         self.stopped = True
         self.gallery.previews.close()
+        search_jobs = self.gallery.search.close()
         self.shutdown()
         self.server_close()
         self.pool.shutdown(wait=False)
-        return tuple(self.jobs)
+        return tuple(self.jobs) + search_jobs

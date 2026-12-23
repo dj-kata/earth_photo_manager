@@ -179,6 +179,21 @@ class MobileDialogTests(unittest.TestCase):
             reopened.close()
             reopened.thumbnail_executor.shutdown(wait=True)
 
+    def test_status_sharing_requires_separate_opt_in_and_resets(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1",0))
+            self.dialog.port.setValue(sock.getsockname()[1])
+        self.assertFalse(self.dialog.statuses.isChecked())
+        self.dialog.statuses.setChecked(True)
+        self.dialog.switch()
+        self.assertEqual(self.dialog.server.gallery.status_database,self.window.tag_store.database_path)
+        self.assertIsNone(self.dialog.server.gallery.tag_database)
+        self.assertFalse(self.dialog.statuses.isEnabled())
+        self.dialog.switch()
+        self.assertFalse(self.dialog.statuses.isChecked())
+        self.dialog.switch()
+        self.assertIsNone(self.dialog.server.gallery.status_database)
+
     def test_tag_sharing_requires_opt_in_each_session(self):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))

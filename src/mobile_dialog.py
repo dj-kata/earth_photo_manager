@@ -58,6 +58,8 @@ class MobileDialog(QDialog):
         self.tags = QCheckBox("写真のタグも表示")
         form.addRow(self.tags)
         form.addRow(QLabel("オンにすると、共有する写真に付けた人名などのタグ名と色も公開されます。"))
+        self.statuses = QCheckBox("お気に入り・投稿状態の検索を許可")
+        form.addRow(self.statuses)
         self.toggle = QPushButton()
         self.toggle.clicked.connect(self.switch)
         form.addRow(self.toggle)
@@ -80,7 +82,7 @@ class MobileDialog(QDialog):
         if not active:
             self.address.clear()
             self.address.addItems([str(i) for i in interfaces()])
-        for widget in (self.address, self.port, self.edge, self.tags):
+        for widget in (self.address, self.port, self.edge, self.tags, self.statuses):
             widget.setEnabled(not active)
         self.toggle.setText("共有を停止" if active else "共有を開始")
         self.toggle.setEnabled(active or self.address.count() > 0)
@@ -99,8 +101,9 @@ class MobileDialog(QDialog):
             port = self.port.value()
             edge = self.edge.currentText()
             database = parent.tag_store.database_path if self.tags.isChecked() else None
+            status_db = parent.tag_store.database_path if self.statuses.isChecked() else None
             gallery = Gallery(parent.roots, parent.thumbnail_cache.cache_dir, int(edge),
-                              tag_database=database)
+                              tag_database=database, status_database=status_db)
             try:
                 self.server = MobileServer(IPv4Interface(self.address.currentText()), port, gallery)
             except OSError as exc:
@@ -121,6 +124,7 @@ class MobileDialog(QDialog):
             self.pending_requests()
             self.server = None
             self.tags.setChecked(False)
+            self.statuses.setChecked(False)
             self.sharing_changed.emit()
             self.qr.clear()
             self.url.clear()
